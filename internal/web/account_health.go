@@ -137,6 +137,9 @@ func ClassifyError(err error) ErrorCategory {
 		case 422:
 			return CategoryRetryable422
 		}
+		if dialErr.Status != 0 {
+			return CategoryUnknown
+		}
 		if dialErr.Kind != "" {
 			return ErrorCategory(dialErr.Kind)
 		}

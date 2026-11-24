@@ -136,6 +136,27 @@ func TestResolverIncrementalBoundary(t *testing.T) {
 	}
 }
 
+func TestResolverMatchesStructuredToolResultAfterBoundCall(t *testing.T) {
+	t.Setenv("M365_SESSION_CACHE", filepath.Join(t.TempDir(), "sessions.json"))
+	sr := openSessionResolver()
+	request := resolverTestRequest("203.0.113.10", "client-a", "alice")
+	toolCalls := []map[string]any{{"id": "call-1", "type": "function", "function": map[string]any{"name": "get_order", "arguments": `{"order_id":"SO-17"}`}}}
+	history := []oaiMsg{
+		{Role: "user", Content: "Find order SO-17"},
+		{Role: "assistant", Content: nil, ToolCalls: toolCalls},
+	}
+	sr.Bind("session-1", "conversation-1", "account-1", &oaiReq{Messages: history}, "", request)
+
+	messages := append(cloneMessages(history),
+		oaiMsg{Role: "tool", ToolCallID: "call-1", Content: "Order SO-17: memo=old"},
+		oaiMsg{Role: "user", Content: "Update its memo"},
+	)
+	resolved := sr.Resolve(resolverTestRequest("203.0.113.10", "client-a", "alice"), &oaiReq{Messages: messages})
+	if resolved.IsNew || resolved.ConversationID != "conversation-1" || resolved.HistoryLen != 2 {
+		t.Fatalf("structured tool result did not resume the bound call: %+v", resolved)
+	}
+}
+
 func TestResolverEvictsAfterTTL(t *testing.T) {
 	t.Setenv("M365_SESSION_CACHE", filepath.Join(t.TempDir(), "sessions.json"))
 	sr := openSessionResolver()

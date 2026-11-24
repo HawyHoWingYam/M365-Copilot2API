@@ -51,6 +51,16 @@ func TestUpstreamErrorClassification(t *testing.T) {
 	}
 }
 
+func TestUnclassifiedChatHubHTTPStatusIsNotTransient(t *testing.T) {
+	err := &chathub.DialError{Status: http.StatusNotFound}
+	if got := ClassifyError(err); got != CategoryUnknown {
+		t.Fatalf("404 dial status category=%s, want UNKNOWN", got)
+	}
+	if IsTransientTransport(err) || IsFailoverRetriable(err) {
+		t.Fatal("unclassified 404 dial status must not be treated as transient or failover-retriable")
+	}
+}
+
 func TestAccountHealthLifecycle(t *testing.T) {
 	h := newAccountHealth()
 	const id = "acct-1"

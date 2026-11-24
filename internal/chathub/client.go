@@ -456,7 +456,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		var resp *http.Response
 		conn, resp, err = c.Dialer.DialContext(ctx, wsURL, c.HTTPHeader.Clone())
 		if err != nil {
-			if resp != nil && (resp.StatusCode == 429 || resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 503) {
+			if resp != nil {
 				retryAfter := 0
 				if v, _ := strconv.Atoi(resp.Header.Get("Retry-After")); v > 0 {
 					retryAfter = v

@@ -59,12 +59,12 @@ func TestExplicitSessionIDIsolatedByTenant(t *testing.T) {
 	bind := func(key, conv string) {
 		r := tenantReq(key, "203.0.113.9", "ua")
 		r.Header.Set("X-M365-Session-Id", "shared-id")
-		sr.Bind("", conv, "acc-"+key, &oaiReq{Messages: []oaiMsg{{Role: "user", Content: "hi " + key}}}, "", r)
+		sr.Bind("", conv, "acc-"+key, &oaiReq{Messages: []oaiMsg{{Role: "user", Content: "same shared prompt"}}}, "", r)
 	}
 	resolve := func(key string) ResolveResult {
 		r := tenantReq(key, "203.0.113.9", "ua")
 		r.Header.Set("X-M365-Session-Id", "shared-id")
-		return sr.Resolve(r, &oaiReq{Messages: []oaiMsg{{Role: "user", Content: "hi " + key}}})
+		return sr.Resolve(r, &oaiReq{Messages: []oaiMsg{{Role: "user", Content: "same shared prompt"}}})
 	}
 
 	bind("alice", "conv-alice")
@@ -75,6 +75,22 @@ func TestExplicitSessionIDIsolatedByTenant(t *testing.T) {
 	}
 	if got := resolve("bob"); got.IsNew || got.ConversationID != "conv-bob" {
 		t.Fatalf("bob explicit resume: IsNew=%v conv=%q, want conv-bob", got.IsNew, got.ConversationID)
+	}
+}
+
+func TestExplicitSessionIDDoesNotFallThroughToContextMatch(t *testing.T) {
+	sr := newTenantResolver(t)
+	messages := []oaiMsg{{Role: "user", Content: "identical prompt"}, {Role: "assistant", Content: "same answer"}}
+	bind := tenantReq("same-tenant", "203.0.113.9", "ua")
+	bind.Header.Set(sessionHeaderName, "chat-a")
+	sr.Bind("session-a", "conversation-a", "account-a", &oaiReq{Messages: messages}, "", bind)
+
+	resume := tenantReq("same-tenant", "203.0.113.9", "ua")
+	resume.Header.Set(sessionHeaderName, "chat-b")
+	request := &oaiReq{Messages: append(cloneMessages(messages), oaiMsg{Role: "user", Content: "follow up"})}
+	resolved := sr.Resolve(resume, request)
+	if !resolved.IsNew {
+		t.Fatalf("distinct explicit chat id reused conversation %q via %q", resolved.ConversationID, resolved.MatchedBy)
 	}
 }
 

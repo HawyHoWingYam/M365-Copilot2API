@@ -314,6 +314,9 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 				}
 			}
 		}
+		// An explicit client chat id is authoritative. An unbound id starts a
+		// new chat and must not fall through to an implicit content match.
+		return ResolveResult{IsNew: true}
 	}
 
 	// 鍐呭閿細鍗忚娑堟伅鍚嶅簭鍒椾弗鏍肩瓑浜庢煇涓凡璁板綍浼氳瘽鐨勫巻鍙叉椂鐩存帴澶嶇敤杩欎釜
@@ -457,6 +460,17 @@ func contextPrefixLen(hist, msgs []oaiMsg) int {
 		}
 		if a.End > len(hist) {
 			break
+		}
+	}
+	if !boundary && len(msgs) > len(hist) {
+		last, next := hist[len(hist)-1], msgs[len(hist)]
+		if last.Role == "assistant" && len(last.ToolCalls) > 0 && next.Role == "tool" {
+			for _, call := range last.ToolCalls {
+				if id, _ := call["id"].(string); id != "" && id == next.ToolCallID {
+					boundary = true
+					break
+				}
+			}
 		}
 	}
 	if !boundary {
