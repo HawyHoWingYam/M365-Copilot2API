@@ -3,8 +3,12 @@ package web
 import (
 	"encoding/json"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"m365-copilot2api/internal/auth"
 )
 
 func TestModelTokenLimitsAreConsistent(t *testing.T) {
@@ -46,6 +50,14 @@ func TestModelsAdvertiseContextAndReasoning(t *testing.T) {
 	for _, m := range body.Data {
 		if m["owned_by"] != "gateway" || m["description"] != "Public model endpoint." {
 			t.Fatalf("model catalog exposes provider details: %#v", m)
+		}
+		routeInfo, ok := m["m365"].(map[string]any)
+		if !ok || routeInfo["route_status"] != "configured" || routeInfo["identity_verification"] != "per_response" {
+			t.Fatalf("catalog does not distinguish a configured route from runtime verification: %#v", m["m365"])
+		}
+		modalities, ok := m["modalities"].(map[string]any)
+		if !ok || modalities["input"] == nil || modalities["output"] == nil {
+			t.Fatalf("model modalities must use the standard input/output object: %#v", m["modalities"])
 		}
 		baseInstructions, ok := m["base_instructions"].(string)
 		if !ok || baseInstructions == "" {
@@ -143,6 +155,51 @@ func TestModelsAdvertiseContextAndReasoning(t *testing.T) {
 	}
 }
 
+func TestModelCatalogAdvertisesResponsesEndpoint(t *testing.T) {
+	store, err := auth.OpenStore(filepath.Join(t.TempDir(), "accounts.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	account, err := store.Upsert(auth.TokenSet{
+		AccessToken: "catalog-test-token", RefreshToken: "catalog-test-refresh",
+		ExpiresAt: time.Now().Add(time.Hour), HomeOID: "catalog-test-account", TenantID: "catalog-test-tenant",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultRuntimeSettings()
+	cfg.ModelMappings = []modelMapping{{PublicModel: "configured-catalog-model", UpstreamTone: "Gpt_5_6_Reasoning", DisplayName: "Configured", DefaultReasoningLevel: "medium"}}
+	s := &Server{
+		tokens: store,
+		settings: &settingsStore{
+			v: cfg, selectorLoaded: true,
+			selector: modelSelectorSnapshot{
+				Accounts:  map[string][]selectorModel{account.ID: {{Tone: "Auto_Catalog_Tone", Title: "Auto discovered"}}},
+				PublicIDs: map[string]string{"Auto_Catalog_Tone": "auto-discovered-catalog-model"},
+			},
+		},
+	}
+
+	seen := map[string]bool{}
+	for _, model := range s.modelCatalog() {
+		id, _ := model["id"].(string)
+		seen[id] = true
+		endpoints, ok := model["supported_endpoints"].([]string)
+		if model["tool_calls"] == false {
+			if ok {
+				t.Errorf("image model %q must not claim a Responses endpoint: %#v", id, endpoints)
+			}
+		} else if !ok || len(endpoints) != 1 || endpoints[0] != "/responses" {
+			t.Errorf("model %q supported_endpoints=%#v, want [\"/responses\"]", id, model["supported_endpoints"])
+		}
+	}
+	for _, id := range []string{"configured-catalog-model", "auto-discovered-catalog-model"} {
+		if !seen[id] {
+			t.Errorf("model catalog missing %q", id)
+		}
+	}
+}
+
 func TestModelCatalogAdvertisesFluxImages(t *testing.T) {
 	seen := map[string]bool{}
 	for _, model := range modelCatalog() {
@@ -203,6 +260,41 @@ func TestReasoningEffortRouting(t *testing.T) {
 	}
 	if _, err := reasoningTone("gpt-5.6-reasoning", "extreme"); err == nil {
 		t.Fatal("invalid effort accepted")
+	}
+}
+
+func TestStrictRoutingRequiresExplicitToneForAdvertisedModels(t *testing.T) {
+	t.Setenv("M365_STRICT_MODEL", "1")
+	for _, model := range modelCatalog() {
+		id, _ := model["id"].(string)
+		if isImageModel(id) {
+			continue
+		}
+		tone, err := reasoningTone(id, "")
+		if err != nil || strings.EqualFold(tone, "magic") {
+			t.Errorf("advertised model %q has no exact route: tone=%q err=%v", id, tone, err)
+		}
+	}
+}
+
+func TestStrictRoutingRejectsFallbackTone(t *testing.T) {
+	t.Setenv("M365_STRICT_MODEL", "1")
+	for _, model := range []string{"asd", "gpt-99.9-reasoning", ""} {
+		tone, err := reasoningTone(model, "")
+		if err == nil || tone != "" {
+			t.Errorf("model %q silently routed to tone=%q err=%v", model, tone, err)
+		}
+	}
+}
+
+func TestAdminModelTestRejectsUnknownModelInStrictMode(t *testing.T) {
+	t.Setenv("M365_STRICT_MODEL", "1")
+	s := &Server{}
+	r := httptest.NewRequest("POST", "/api/admin/model-test", strings.NewReader(`{"model":"asd"}`))
+	w := httptest.NewRecorder()
+	s.adminModelTest(w, r)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "unknown model: asd") {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 

@@ -400,7 +400,7 @@ func (s *Store) SetAccountsBatch(ids []string, schedule, webSearch *bool, system
 	return len(idx), nil
 }
 
-func (s *Store) UpdateRefreshToken(id, refreshToken string) error {
+func (s *Store) UpdateRefreshToken(id, refreshToken string, expected ...string) error {
 	refreshToken = strings.TrimSpace(refreshToken)
 	if refreshToken == "" {
 		return nil
@@ -409,9 +409,17 @@ func (s *Store) UpdateRefreshToken(id, refreshToken string) error {
 	defer s.mu.Unlock()
 	for i := range s.data.Accounts {
 		if s.data.Accounts[i].ID == id {
+			if len(expected) != 0 && s.data.Accounts[i].RefreshToken != expected[0] {
+				return nil
+			}
+			previous := s.data.Accounts[i]
 			s.data.Accounts[i].RefreshToken = refreshToken
 			s.data.Accounts[i].UpdatedAt = time.Now()
-			return s.saveLocked()
+			if err := s.saveLocked(); err != nil {
+				s.data.Accounts[i] = previous
+				return err
+			}
+			return nil
 		}
 	}
 	return errors.New("account not found")

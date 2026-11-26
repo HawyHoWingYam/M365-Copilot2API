@@ -2,27 +2,31 @@
 
 ## Context
 
-在 `internal/web/server.go`，`buildAnswerRequest` 會帶入已解析的 `ConversationID` 與 `SessionID`，但 router 的選工具、修正和重試分支另造不帶 ID 的請求。`internal/chathub/client.go` 對空 ID 產生新值；換 WebSocket 本身並不要求換對話。串流 router 甚至會把成功的規劃對話交給 `dropTransientConversation`。一般綁定保存的是模型文字，但客戶端在工具輪收到的是帶呼叫 ID 的結構化 `tool_calls`。
+`internal/web/server.go` routes tool selection, repair, retries and final answers through ChatHub; the client receives structured `tool_calls` and executes them externally. The gateway cannot observe a side effect unless the client returns the matching tool result. `sessionResolver` retains tenant-scoped chat history, but ordinary binds are flushed asynchronously; a pending tool call therefore needs a synchronous durable boundary before it is returned to the client. The earlier continuity changes already preserve a single upstream binding and isolate explicit chats and temporary sessions.
+
+The repository's HAR summaries contain no verified signal for permanent Copilot conversation invalidation. Generic HTTP status, timeout, or a silent reconnect is ambiguous and is not evidence to replace a conversation.
 
 ## Goals / Non-Goals
 
-**Goals:** 不要求所有客戶端改傳新欄位；串流與非串流的工具輪都能接回同一串，且不改既有的工具呼叫協定。
+**Goals:** Keep one upstream conversation per identifiable persistent client chat; preserve it on transient or unknown failures; make pending tool calls discoverable on client retry; and prevent the gateway from returning the same unresolved tool write again.
 
-**Non-Goals:** 不把所有帳號流量合併成一串，不強制切換規劃模式，不改一次性對話的語意，不保證外部工具「恰好執行一次」。在 Copilot 打開同一串時仍可能看到工具規劃指令；本變更解決分串，不隱藏這些訊息。
+**Non-Goals:** Infer permanent conversation invalidation, automatically replace a bound chat, guarantee exactly-once execution by an external client-side tool runner, or automatically select a read-only verification tool without a trusted semantic designation.
 
 ## Decisions
 
-1. **用客戶端聊天辨認對話，不用「帳號最近一串」。** 沿用 `sessionResolver`：優先使用經租戶及擁有權核對的明確綁定，否則使用同租戶、可唯一核對的聊天歷史。僅有相同帳號、模型、系統提示或訊息數不足以復用；`convCache` 的命中不能越過這條界線。明確的新聊天及臨時聊天不繼承舊串。
-2. **每個上游步驟共用當前綁定。** 首次規劃建串後立即保存帳號、對話與工作階段 ID，即使回傳工具呼叫就提早結束亦然。記錄客戶端實際收到的工具名稱、參數與呼叫 ID，而非以 `CALL_TOOL` 原文比對歷史。規劃、修正、無工具後的回答及下一次追問都傳同一組 ID；只有確認沿用同串時才可只傳新增訊息。不得把已綁定的對話送往一次性清理。這保留現有規劃模式，不另設規劃專用串。
-3. **分開處理「連線斷了」與「對話不存在」。** 對逾時、限流及暫時性連線錯誤保留原綁定，在現有請求時限內有限次重連原帳號／原串；仍無法判定時回傳可重試錯誤，不用換串探測。上游明確回報對話不存在，或已確認無法再用原帳號存取時，才在已授權範圍建立一個替代串。以同一聊天為單位更新綁定，避免並行重試各開一串。首個替代請求重建任務上下文，不發送只有舊串能解讀的增量。將換串通知透過相容的回應中繼資料傳給客戶端，並在下一個可顯示的文字回覆告知使用者；不要在工具參數中塞通知。
-4. **接續進度，不重播動作。** 以 `agentLedger` 為基礎，把已發出的工具呼叫與客戶端結果按呼叫 ID 配對。記錄已交付或可能已交付的呼叫，再傳出串流／非串流回應；中斷後缺少結果視作未知，不視作未執行。恢復時帶入原始目標、已確認結果與未知事項。對未知的寫入，只允許有依據的唯讀查核；不能安全辨認查核工具或無法驗證時，直接回報未確認。不要因請求使用新呼叫 ID 就再發出同一筆寫入，也不要合成成功的工具結果。
+1. **Use the client's chat identity as the boundary.** Continue using tenant-scoped `X-M365-Session-Id` and existing ownership-checked session resolution. A new explicit ID starts an independent persistent chat. Temporary one-shot requests neither read nor write persistent bindings or conversation cache.
+2. **Carry the binding through every model step.** Router, repair, constrained retry, final answer and subsequent turns use the same account, conversation ID and session ID. Persist structured tool-call history, including call ID, name and arguments, before returning the call to the client.
+3. **Never infer invalidation from ambiguous errors.** For timeout, 429, cancellation and unknown errors, retain the original binding, return retryable continuation guidance, and do not switch accounts, clear the binding or create another conversation. The client retries with the same identity. A new conversation exists only when the client explicitly chooses a new tenant-scoped session ID.
+4. **Durably reserve pending tool calls before delivery.** Under a tenant/chat-scoped atomic update, append the structured call(s) to the binding and synchronously flush that binding before the response can expose `tool_calls`. If persistence fails, withhold the tool call. Concurrent requests may not both transition the same chat from no pending call to a pending call; only the request that records the pending call may deliver it.
+5. **Reconcile pending calls and retain completed evidence before planning again.** On a retry, compare the binding's stored assistant tool calls with client-returned tool results by call ID. If a previously delivered call has no result, return an explicit unconfirmed-outcome error before asking the model to plan more work. If matching results are present, atomically replace the pending reservation with durable completed-call evidence, then continue on the same chat. Rebuild planning evidence from the owned binding when the client omits older tool messages, so a later answer failure followed by a minimal retry cannot make the completed write appear unexecuted. Do not synthesize success. Without an explicitly trusted read-only verification designation, report an unresolved result as unconfirmed rather than guessing or retrying the write.
 
 ## Risks / Trade-offs
 
-- **無法辨識是否同一聊天** → 不用猜測或跨租戶取回紀錄；應保留既有的明確識別方式。
-- **延遲換串可能多花一次重連時間** → 受既有逾時／重試預算限制，取消請求即停止。原串狀態不明時保留綁定，讓下一次請求仍可接回。
-- **中斷時客戶端可能已改動外部資料** → 測試同時覆蓋「操作已完成」及「結果丟失」，不以模型文字作為執行證據。
+- **Copilot's conversation is actually unavailable but provides no verified signal** → retain the binding and return a retryable error; an explicit client-created session starts a separate chat rather than an automatic, potentially incorrect migration.
+- **The client loses the tool-call response after the pending call is durably stored** → subsequent retries are blocked as outcome-unknown until the client returns a result or the user explicitly starts another chat. This is intentionally at-most-once gateway delivery, not exactly-once external execution.
+- **The synchronous flush fails** → do not emit the tool call; return an error before the client can execute the external operation.
+- **Parallel requests target one identifiable chat** → atomically reserve the pending call so only one response can deliver it; requests that observe the pending call receive an unconfirmed-result response.
 
 ## Migration Plan
 
-沿用既有聊天綁定；從部署後的請求起採用新行為，不回填、合併或刪除歷史對話。先以可控制對話 ID 及失敗類型的假上游驗證，更換版本時不對外部系統重播測試寫入。回滾只還原網關版本，已存在的 Copilot 對話不需搬移。
+Do not merge, delete or backfill existing Copilot conversations. Existing explicit session IDs continue to resolve as before. Use a local fake upstream and temporary persistence files to verify sync durability, reload, retries and races; never perform test writes against NetSuite. Rollback restores the gateway version; it does not alter existing cloud conversations.

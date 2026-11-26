@@ -39,7 +39,7 @@ export function AccountsPage({ push }: { push: Push }) {
   const [testModels, setTestModels] = useState<string[]>([]);
   const [testModel, setTestModel] = useState("");
   const [testPrompt, setTestPrompt] = useState('Say "OK" in one word.');
-  const [testResult, setTestResult] = useState<{ status: "idle" | "busy" | "ok" | "fail"; latencyMs?: number; reply?: string; error?: string }>({ status: "idle" });
+  const [testResult, setTestResult] = useState<{ status: "idle" | "busy" | "ok" | "fail"; latencyMs?: number; reply?: string; verification?: string; error?: string }>({ status: "idle" });
 
   const openTest = async () => {
     setTestResult({ status: "idle" });
@@ -60,7 +60,7 @@ export function AccountsPage({ push }: { push: Push }) {
     const started = performance.now();
     try {
       const d = await api("/api/admin/models/test", { method: "POST", body: JSON.stringify({ model: testModel, prompt: testPrompt }) });
-      setTestResult({ status: "ok", latencyMs: d.latency_ms ?? Math.round(performance.now() - started), reply: d.reply ?? "" });
+      setTestResult({ status: "ok", verification: d.model_route?.verification ?? "unverified", latencyMs: d.latency_ms ?? Math.round(performance.now() - started), reply: d.reply ?? "" });
     } catch (e: any) {
       setTestResult({ status: "fail", error: String(e?.message ?? e) });
     }
@@ -346,7 +346,7 @@ export function AccountsPage({ push }: { push: Push }) {
             </div>
             {testResult.status === "ok" ? (
               <div className="highlight-box success">
-                <div className="highlight-box-title">{t("Healthy")} · {testResult.latencyMs} ms</div>
+                <div className="highlight-box-title">{t("Healthy")} · {testResult.latencyMs} ms · {t("Verification")} {t(testResult.verification ?? "unverified")}</div>
                 <p>{testResult.reply}</p>
               </div>
             ) : testResult.status === "fail" ? (

@@ -58,9 +58,11 @@ func TestAdminSettingsHTTP(t *testing.T) {
 		t.Fatalf("GET=%d %s", w.Code, w.Body.String())
 	}
 	var getBody struct {
-		Settings      runtimeSettings `json:"settings"`
-		CodexModels   []string        `json:"codexModels"`
-		UpstreamTones []string        `json:"upstreamTones"`
+		Settings                  runtimeSettings `json:"settings"`
+		ToolPlanningModeEffective string          `json:"toolPlanningModeEffective"`
+		ToolPlanningModeSource    string          `json:"toolPlanningModeSource"`
+		CodexModels               []string        `json:"codexModels"`
+		UpstreamTones             []string        `json:"upstreamTones"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &getBody); err != nil {
 		t.Fatal(err)
@@ -69,6 +71,9 @@ func TestAdminSettingsHTTP(t *testing.T) {
 	// shipped. Custom mappings can be added through the console.
 	if len(getBody.CodexModels) == 0 || len(getBody.UpstreamTones) == 0 {
 		t.Fatalf("missing model mapping settings: %#v", getBody)
+	}
+	if getBody.ToolPlanningModeEffective != getBody.Settings.ToolPlanningMode || getBody.ToolPlanningModeSource == "" {
+		t.Fatalf("missing effective planning mode metadata: %#v", getBody)
 	}
 	v := st.get()
 	v.MaxToolCallsPerTurn = 1

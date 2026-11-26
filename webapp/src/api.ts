@@ -1,5 +1,3 @@
-const AUTH_KEY = "m365_admin_session";
-
 export async function api(path: string, opts: { method?: string; body?: string } = {}): Promise<any> {
   const res = await fetch(path, {
     method: opts.method ?? "GET",
@@ -29,20 +27,7 @@ export async function login(password: string): Promise<{ must_change_password?: 
   if (!res.ok) {
     throw new Error(data?.error?.code === "admin_login_locked" ? "admin_login_locked" : data?.error?.message ?? "login failed");
   }
-  try {
-    if (localStorage.getItem("m365_remember") === "1") {
-      sessionStorage.setItem(AUTH_KEY, "1");
-    }
-  } catch {}
   return data;
-}
-
-export function isLoggedIn(): boolean {
-  try {
-    return sessionStorage.getItem(AUTH_KEY) === "1";
-  } catch {
-    return false;
-  }
 }
 
 export function setRemember(on: boolean) {

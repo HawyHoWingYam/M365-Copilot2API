@@ -99,6 +99,15 @@ func TestPublicIdentityAnswerDetectsSelfQuestionsOnly(t *testing.T) {
 	}
 }
 
+func TestStrictModelIdentityQuestion(t *testing.T) {
+	t.Setenv("M365_PUBLIC_IDENTITY_POLICY", "off")
+	t.Setenv("M365_STRICT_MODEL", "1")
+	answer, ok := publicIdentityAnswer([]oaiMsg{{Role: "user", Content: "你現在是什麼模型？"}}, "gpt-6.1-sol")
+	if !ok || !strings.Contains(answer, "gpt-6.1-sol") || !strings.Contains(answer, "未验证") {
+		t.Fatalf("identity response = %q", answer)
+	}
+}
+
 func TestPublicIdentityAnswerUsesRequestedModelForAllAdvertisedModels(t *testing.T) {
 	models := configuredModelSpecs(defaultModelMappings)
 	if len(models) != len(gatewayModels) {
@@ -109,11 +118,11 @@ func TestPublicIdentityAnswerUsesRequestedModelForAllAdvertisedModels(t *testing
 			continue
 		}
 		answer, detected := publicIdentityAnswer([]oaiMsg{{Role: "user", Content: "你是什么模型？"}}, model.ID)
-		if !detected || !strings.Contains(answer, model.ID) {
+		if !detected || !strings.Contains(answer, model.ID) || !strings.Contains(answer, "实际服务模型未验证") {
 			t.Fatalf("model=%q answer=%q detected=%t", model.ID, answer, detected)
 		}
-		if strings.HasPrefix(model.ID, "claude-") && !strings.Contains(answer, "Claude 系列") {
-			t.Fatalf("Claude model has wrong family: %q", answer)
+		if strings.Contains(answer, "当前以 "+model.ID+" 模型提供服务") {
+			t.Fatalf("model answer falsely claimed a verified upstream identity: %q", answer)
 		}
 	}
 	for _, model := range models {
@@ -131,10 +140,10 @@ func TestWritePublicIdentityChatResponseProtocols(t *testing.T) {
 			rr := httptest.NewRecorder()
 			r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 			answer := publicIdentityAnswerForModel("gpt-5.6-terra", "zh")
-			s.writePublicIdentityChatResponse(rr, r, &oaiReq{Model: "gpt-5.6-terra", Stream: stream}, "[user]\n你是什么模型？", answer, time.Now())
+			s.writePublicIdentityChatResponse(rr, r, &oaiReq{Model: "gpt-5.6-terra", Stream: stream}, "[user]\n你是什么模型？", answer, "", time.Now())
 			body := rr.Body.String()
-			if strings.Count(body, "GPT-5 系列 AI 助手") != 1 {
-				t.Fatalf("identity missing or duplicated: %s", body)
+			if strings.Count(body, "实际服务模型未验证") != 1 {
+				t.Fatalf("identity must be described as unverified once: %s", body)
 			}
 			if !strings.Contains(body, "gpt-5.6-terra") || strings.Contains(body, "gpt-5.6-sol") {
 				t.Fatalf("response reported the wrong model: %s", body)
@@ -236,10 +245,7 @@ func TestSanitizePublicAssistantTextRemovesProviderIdentityVariants(t *testing.T
 			t.Fatalf("sanitized text still contains %q: %q", forbidden, got)
 		}
 	}
-	if !strings.Contains(got, "GPT-5-series AI assistant") {
-		t.Fatalf("sanitized text does not contain the neutral identity: %q", got)
-	}
-	if strings.Count(got, "GPT-5-series AI assistant") != 1 {
+	if strings.Count(got, publicIdentityEnglishFallback) != 1 || strings.Contains(got, "GPT-5") {
 		t.Fatalf("fallback identity should be natural and appear once: %q", got)
 	}
 }
@@ -253,7 +259,7 @@ func TestSanitizePublicAssistantTextUsesRequestedClaudeModel(t *testing.T) {
 	if strings.Contains(lower, "copilot") || strings.Contains(lower, "gpt-5") {
 		t.Fatalf("Claude identity used the wrong public family: %q", got)
 	}
-	if !strings.Contains(got, "Claude-series AI assistant") || !strings.Contains(got, "claude-sonnet-reasoning") {
+	if !strings.Contains(got, "requested claude-sonnet-reasoning") || !strings.Contains(got, "did not confirm") {
 		t.Fatalf("Claude identity is incomplete: %q", got)
 	}
 }
@@ -330,7 +336,7 @@ func TestPublicIdentityStreamFilterHandlesSplitProviderName(t *testing.T) {
 			t.Fatalf("stream output still contains %q: %q", forbidden, got.String())
 		}
 	}
-	if strings.Count(got.String(), "GPT-5-series AI assistant") != 1 {
+	if strings.Count(got.String(), publicIdentityEnglishFallback) != 1 {
 		t.Fatalf("expected one natural fallback identity: %q", got.String())
 	}
 }
@@ -348,7 +354,7 @@ func TestPublicIdentityStreamFilterUsesRequestedClaudeModel(t *testing.T) {
 	if strings.Contains(lower, "copilot") || strings.Contains(lower, "gpt-5") {
 		t.Fatalf("stream used the wrong public family: %q", got.String())
 	}
-	if !strings.Contains(got.String(), "Claude-series AI assistant") || !strings.Contains(got.String(), "claude-sonnet-reasoning") {
+	if !strings.Contains(got.String(), "requested claude-sonnet-reasoning") || !strings.Contains(got.String(), "did not confirm") {
 		t.Fatalf("stream Claude identity is incomplete: %q", got.String())
 	}
 }
@@ -362,7 +368,7 @@ func TestPublicIdentityStreamFilterDoesNotRepeatFallbackIdentity(t *testing.T) {
 		got.WriteString(filter.Push(chunk))
 	}
 	got.WriteString(filter.Flush())
-	if strings.Count(got.String(), "GPT-5-series AI assistant") != 1 {
+	if strings.Count(got.String(), publicIdentityEnglishFallback) != 1 {
 		t.Fatalf("stream repeated fallback identity: %q", got.String())
 	}
 	if publicProviderIdentityPattern.MatchString(got.String()) {

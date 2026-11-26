@@ -13,17 +13,20 @@ import (
 )
 
 type UsageRecord struct {
-	Time         time.Time `json:"time"`
-	APIKeyPrefix string    `json:"api_key_prefix"`
-	AccountEmail string    `json:"account_email"`
-	Model        string    `json:"model"`
-	Endpoint     string    `json:"endpoint"`
-	Stream       bool      `json:"stream"`
-	InputTokens  int64     `json:"input_tokens"`
-	OutputTokens int64     `json:"output_tokens"`
-	CacheTokens  int64     `json:"cache_tokens"`
-	DurationMs   int64     `json:"duration_ms"`
-	Status       int       `json:"status"`
+	Time              time.Time `json:"time"`
+	APIKeyPrefix      string    `json:"api_key_prefix"`
+	AccountEmail      string    `json:"account_email"`
+	Model             string    `json:"model"`
+	ModelVerification string    `json:"model_verification,omitempty"`
+	UpstreamTone      string    `json:"upstream_tone,omitempty"`
+	UpstreamModel     string    `json:"upstream_model,omitempty"`
+	Endpoint          string    `json:"endpoint"`
+	Stream            bool      `json:"stream"`
+	InputTokens       int64     `json:"input_tokens"`
+	OutputTokens      int64     `json:"output_tokens"`
+	CacheTokens       int64     `json:"cache_tokens"`
+	DurationMs        int64     `json:"duration_ms"`
+	Status            int       `json:"status"`
 }
 
 const maxUsageRecords = 50000

@@ -14,6 +14,7 @@ type pooledConn struct {
 	conn      *websocket.Conn
 	created   time.Time
 	handshook bool
+	wsURL     string
 }
 
 const maxPoolPerKey = 2
@@ -43,8 +44,7 @@ func NewConnPool(dialer *websocket.Dialer, header http.Header) *ConnPool {
 
 func (p *ConnPool) key(oid, tid string) string { return oid + "|" + tid }
 
-func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*websocket.Conn, bool, error) {
-	_ = wsURL
+func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*websocket.Conn, string, bool, error) {
 	p.mu.Lock()
 	key := p.key(oid, tid)
 	conns := p.conns[key]
@@ -53,7 +53,7 @@ func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*we
 		if time.Since(pc.created) < 2*time.Minute && pc.handshook {
 			p.conns[key] = append(conns[:i], conns[i+1:]...)
 			p.mu.Unlock()
-			return pc.conn, true, nil
+			return pc.conn, pc.wsURL, true, nil
 		}
 		pc.conn.Close()
 		conns = append(conns[:i], conns[i+1:]...)
@@ -66,9 +66,9 @@ func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*we
 		if resp != nil {
 			log.Printf("[connpool] dial failed oid=%s status=%d", oid, resp.StatusCode)
 		}
-		return nil, false, err
+		return nil, "", false, err
 	}
-	return conn, false, nil
+	return conn, wsURL, false, nil
 }
 
 func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
@@ -114,7 +114,7 @@ func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
 		p.mu.Unlock()
 		return false
 	}
-	p.conns[key] = append(p.conns[key], &pooledConn{conn: conn, created: time.Now(), handshook: true})
+	p.conns[key] = append(p.conns[key], &pooledConn{conn: conn, created: time.Now(), handshook: true, wsURL: websocketURLWithoutToken(wsURL)})
 	p.mu.Unlock()
 
 	log.Printf("[connpool] warmed connection oid=%s tid=%s", acc.OID, acc.TID)

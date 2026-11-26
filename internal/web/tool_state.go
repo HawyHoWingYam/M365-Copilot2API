@@ -1,10 +1,21 @@
 package web
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // validateToolConversation enforces the OpenAI tool protocol without making
 // assumptions about what a tool does. Every assistant call must be followed by
 // exactly one matching tool result before another model turn is requested.
+func isToolHistoryMissingResult(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.Contains(message, "tool results missing before assistant") || strings.Contains(message, "missing tool result for tool_call_id")
+}
+
 func validateToolConversation(messages []oaiMsg) error {
 	if len(messages) > 0 {
 		first := messages[0].Role

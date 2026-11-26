@@ -7,7 +7,7 @@ agent（opencode / codex / claude-code）在生产网关上的端到端压测，
 
 | 模式 | 工具调用 | 工具轮次旁白 | 结论 |
 |---|---|---|---|
-| `router`（默认） | 可用 | 无 | **保持默认** |
+| `router`（推荐用于客户端本地工具） | 可用 | 无 | **客户端本地工具优先使用** |
 | `native` | 不生效 | 有 | 本部署下不可用 |
 
 ## 实测数据
@@ -88,7 +88,7 @@ claude-code: "我会在当前工作目录创建 `note.txt`，随后运行 `dir` 
 { "toolPlanningMode": "router" }
 ```
 
-或 `POST /api/admin/settings` 修改。该字段可热更新，无需重启。
+或通过已认证的 `PUT /api/admin/settings` 修改。该字段可热更新，无需重启。
 
 要让 native 真正可用，需要先补齐上游协议证据：
 

@@ -28,10 +28,18 @@ type responsesRequest struct {
 	Metadata           *oaiMetadata     `json:"metadata,omitempty"`
 }
 
-const customExecWorkspaceInstruction = `You are operating through the caller's local OpenCode execution bridge. Never use, request, or mention Microsoft 365/Copilot native tools. The only permitted execution tool is the caller-provided custom exec tool. The executor already starts in the caller-selected project workspace. Use relative paths only; never guess, cd to, or write under /root, /workspace, /tmp, or any other absolute project path. Inspect pwd and ls before changes. Do not create files outside the current working directory. Never claim a file was created, modified, or verified until custom exec returns a successful result. After every execution, use custom exec to verify the result.`
+const customExecWorkspaceInstruction = `You are operating through the caller's local Codex/OpenCode execution bridge. Never use, request, or mention Microsoft 365/Copilot native tools. The only permitted local execution tool is the caller-provided custom exec tool. Explicitly declared multi_agent_v1 or collaboration tools may be used for child-agent coordination; do not use them to bypass the local execution restrictions. The executor already starts in the caller-selected project workspace. Use relative paths only; never guess, cd to, or write under /root, /workspace, /tmp, or any other absolute project path. Inspect pwd and ls before changes. Do not create files outside the current working directory. A successful custom exec result (including exit code 0 with empty stdout) means that the command ran; empty stdout is not evidence that the command was unavailable or failed. Never claim a file was created, modified, or verified from model text alone: after every write, run a separate custom exec verification such as pwd, ls -l, stat, or a bounded read, then report the observed result. If verification was not run, say that verification is pending rather than saying the write failed.`
 
 func (r responsesRequest) openAI() (oaiReq, error) {
-	o := oaiReq{Model: r.Model, AccountID: r.AccountID, Stream: r.Stream, ToolChoice: r.ToolChoice, User: r.User}
+	registry, tools, hasCustomExec, err := normalizeResponseTools(r)
+	if err != nil {
+		return oaiReq{}, err
+	}
+	choice, err := registry.normalizeChoice(r.ToolChoice)
+	if err != nil {
+		return oaiReq{}, err
+	}
+	o := oaiReq{Model: r.Model, AccountID: r.AccountID, Stream: r.Stream, ToolChoice: choice, User: r.User, Tools: tools, responseTools: registry}
 	// Forward request metadata so /v1/responses clients can use
 	// metadata.copilot_temp_session, and treat new_conversation as an explicit
 	// request to avoid reusing the cached conversation (issue #79).
@@ -61,7 +69,7 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 		o.Reasoning = r.Reasoning
 		o.ReasoningEffort = r.Reasoning.Effort
 	}
-	extraTools := make([]map[string]any, 0, len(r.Tools))
+	replayed := map[string]*ToolCallRecord{}
 	switch v := r.Input.(type) {
 	case string:
 		if v == "" {
@@ -77,11 +85,6 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 			typ, _ := m["type"].(string)
 			switch typ {
 			case "additional_tools":
-				// Codex declares its tools inside the input array as
-				// {"type":"additional_tools","role":"developer","tools":[...]}
-				// rather than in the top-level tools field. Without this the
-				// model is never told what it can call.
-				extraTools = append(extraTools, flattenAdditionalTools(m["tools"])...)
 				continue
 			case "function_call_progress":
 				// Progress is deliberately not converted into an assistant/tool
@@ -103,22 +106,34 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 					return o, fmt.Errorf("custom_tool_call_output missing call_id")
 				}
 				o.Messages = append(o.Messages, oaiMsg{Role: "tool", ToolCallID: strings.TrimSpace(id), Content: m["output"]})
-			case "function_call":
+			case "function_call", "custom_tool_call":
 				id, _ := m["call_id"].(string)
 				name, _ := m["name"].(string)
-				args := m["arguments"]
-				if s, ok := args.(string); ok {
-					var x any
-					if json.Unmarshal([]byte(s), &x) == nil {
-						args = x
-					}
+				namespace, _ := m["namespace"].(string)
+				callType := "function"
+				arguments, ok := m["arguments"].(string)
+				if !ok {
+					arguments = mustJSON(m["arguments"])
 				}
-				o.Messages = append(o.Messages, oaiMsg{Role: "assistant", ToolCalls: []map[string]any{{"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": mustJSON(args)}}}})
-			case "custom_tool_call":
-				id, _ := m["call_id"].(string)
-				name, _ := m["name"].(string)
-				input, _ := m["input"].(string)
-				o.Messages = append(o.Messages, oaiMsg{Role: "assistant", ToolCalls: []map[string]any{{"id": id, "type": "custom", "function": map[string]any{"name": name, "arguments": mustJSON(map[string]any{"input": input})}}}})
+				if typ == "custom_tool_call" {
+					callType = "custom"
+					input, _ := m["input"].(string)
+					arguments = mustJSON(map[string]any{"input": input})
+				}
+				if strings.TrimSpace(id) == "" || replayed[id] != nil {
+					return o, fmt.Errorf("missing or duplicate replayed call_id")
+				}
+				alias, err := registry.bind(responseToolIdentity{Namespace: namespace, Name: name, Type: callType})
+				if err != nil {
+					return o, err
+				}
+				call := map[string]any{"id": id, "type": callType, "function": map[string]any{"name": alias, "arguments": arguments}}
+				if last := len(o.Messages) - 1; last >= 0 && o.Messages[last].Role == "assistant" && len(o.Messages[last].ToolCalls) > 0 {
+					o.Messages[last].ToolCalls = append(o.Messages[last].ToolCalls, call)
+				} else {
+					o.Messages = append(o.Messages, oaiMsg{Role: "assistant", ToolCalls: []map[string]any{call}})
+				}
+				replayed[id] = &ToolCallRecord{CallID: id, Name: name, Namespace: namespace, Type: callType, InternalName: alias}
 			default:
 				role, _ := m["role"].(string)
 				if role == "" {
@@ -137,36 +152,8 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 	default:
 		return o, fmt.Errorf("input must be string or array")
 	}
-	if len(extraTools) > 0 {
-		r.Tools = append(extraTools, r.Tools...)
-	}
-	hasCustomExec := false
-	for _, t := range r.Tools {
-		typ, _ := t["type"].(string)
-		name, _ := t["name"].(string)
-		if typ == "custom" && name == "exec" {
-			hasCustomExec = true
-			break
-		}
-	}
-	for _, t := range r.Tools {
-		typ, _ := t["type"].(string)
-		name, _ := t["name"].(string)
-		if hasCustomExec && !(typ == "custom" && name == "exec") {
-			continue
-		}
-		f := map[string]any{"name": t["name"], "description": t["description"], "parameters": t["parameters"]}
-		if typ == "custom" && name == "exec" {
-			// ChatHub accepts JSON function arguments while Codex exec accepts a
-			// grammar-constrained raw input string. Preserve the distinction in
-			// Tool.Type and bridge the input through a single string field.
-			f["parameters"] = map[string]any{"type": "object", "properties": map[string]any{"input": map[string]any{"type": "string"}}, "required": []string{"input"}, "additionalProperties": false}
-			hasCustomExec = true
-		} else if typ != "function" {
-			continue
-		}
-		b, _ := json.Marshal(f)
-		o.Tools = append(o.Tools, chathub.Tool{Type: typ, Function: b})
+	if err := validateResponseOutputItems(r.Input, replayed, false); err != nil {
+		return o, err
 	}
 	if hasCustomExec {
 		o.Messages = append([]oaiMsg{{Role: "system", Content: customExecWorkspaceInstruction}}, o.Messages...)

@@ -34,6 +34,10 @@ User request and evidence:
 %s`, defs, mode, rules, prompt)
 }
 
+func isNoToolNeededResponse(text string) bool {
+	return strings.EqualFold(strings.TrimSpace(text), "NO_TOOL_NEEDED")
+}
+
 func parseModelToolDecision(text string, tools []map[string]any, choice any) ([]detectedToolCall, bool) {
 	text = strings.TrimSpace(text)
 	// Try the new natural language format first: CALL_TOOL: name({...})

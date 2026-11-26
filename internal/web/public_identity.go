@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	publicAssistantIdentity = "GPT-5 系列 AI 助手"
+	publicAssistantIdentity = "AI 助手"
 )
 
 // publicIdentityPolicyEnabled is opt-in so ordinary upstream responses remain
@@ -85,13 +85,13 @@ var publicIdentityLocalizedQuestionPatterns = []struct {
 }
 
 const (
-	publicIdentityChineseFallback  = "我是 GPT-5 系列 AI 助手。"
-	publicIdentityEnglishFallback  = "I am a GPT-5-series AI assistant."
-	publicIdentityJapaneseFallback = "私は GPT-5 シリーズの AI アシスタントです。"
+	publicIdentityChineseFallback  = "实际服务模型未验证。"
+	publicIdentityEnglishFallback  = "The serving model is unverified."
+	publicIdentityJapaneseFallback = "実際に応答したモデルは未確認です。"
 )
 
 func publicIdentityAnswer(messages []oaiMsg, requestedModel string) (string, bool) {
-	if !publicIdentityPolicyEnabled() {
+	if !strictModelMode() && !publicIdentityPolicyEnabled() {
 		return "", false
 	}
 	for i := len(messages) - 1; i >= 0; i-- {
@@ -118,6 +118,7 @@ func publicIdentityQuestionLanguage(text string) (string, bool) {
 	if text == "" || utf8.RuneCountInString(text) > 96 || publicIdentityQuestionMetaPattern.MatchString(text) {
 		return "", false
 	}
+	text = strings.NewReplacer("現在", "现在", "什麼", "什么", "請問", "请问", "嗎", "吗", "誰", "谁").Replace(text)
 	text = publicIdentitySpaceBeforePunctuationPattern.ReplaceAllString(text, "$1")
 	for _, mark := range []string{"？", "?", "。", ".", "！", "!"} {
 		if index := strings.Index(text, mark); index >= 0 && index+len(mark) < len(text) {
@@ -157,48 +158,41 @@ func publicIdentityAnswerForModel(requestedModel, language string) string {
 	if model == "" || !publicModelID.MatchString(model) {
 		model = defaultPublicModelName
 	}
-	family := "AI"
-	switch {
-	case strings.HasPrefix(strings.ToLower(model), "gpt-"):
-		family = "GPT-5"
-	case strings.HasPrefix(strings.ToLower(model), "claude-"):
-		family = "Claude"
-	}
 	switch language {
 	case "ja":
-		return "私は " + family + " シリーズの AI アシスタントで、現在は " + model + " モデルとして提供されています。"
+		return "ゲートウェイは " + model + " を要求しましたが、上流から実際に処理したモデルを確認できませんでした。"
 	case "zh":
-		return "我是 " + family + " 系列 AI 助手，当前以 " + model + " 模型提供服务。"
+		return "Gateway 请求的模型是 " + model + "；上游未提供可验证的实际模型信息，实际服务模型未验证。"
 	case "ko":
-		return "저는 " + family + " 계열의 AI 어시스턴트이며 현재 " + model + " 모델로 제공됩니다."
+		return "Gateway는 " + model + "을(를) 요청했지만, 상위 서비스가 실제 제공 모델을 확인할 정보를 반환하지 않았습니다."
 	case "es":
-		return "Soy un asistente de IA de la serie " + family + " y actualmente funciono como el modelo " + model + "."
+		return "El gateway solicitó " + model + ", pero el servicio upstream no confirmó qué modelo respondió."
 	case "fr":
-		return "Je suis un assistant IA de la série " + family + ", actuellement fourni par le modèle " + model + "."
+		return "La passerelle a demandé " + model + ", mais le service amont n'a pas confirmé le modèle réellement utilisé."
 	case "de":
-		return "Ich bin ein KI-Assistent der " + family + "-Serie und arbeite derzeit mit dem Modell " + model + "."
+		return "Das Gateway hat " + model + " angefordert, aber der Upstream hat das tatsächlich verwendete Modell nicht bestätigt."
 	case "pt":
-		return "Sou um assistente de IA da série " + family + " e estou usando o modelo " + model + "."
+		return "O gateway solicitou " + model + ", mas o serviço upstream não confirmou qual modelo respondeu."
 	case "it":
-		return "Sono un assistente IA della serie " + family + " e utilizzo attualmente il modello " + model + "."
+		return "Il gateway ha richiesto " + model + ", ma il servizio upstream non ha confermato il modello effettivamente usato."
 	case "ru":
-		return "Я ИИ-ассистент серии " + family + ", сейчас работаю на модели " + model + "."
+		return "Шлюз запросил " + model + ", но upstream не подтвердил фактически использованную модель."
 	case "ar":
-		return "أنا مساعد ذكاء اصطناعي من سلسلة " + family + "، وأعمل حاليًا باستخدام النموذج " + model + "."
+		return "طلبت البوابة النموذج " + model + "، لكن الخدمة upstream لم تؤكد النموذج الذي أجاب فعليًا."
 	case "tr":
-		return "Ben " + family + " serisi bir yapay zeka asistanıyım ve şu anda " + model + " modeliyle çalışıyorum."
+		return "Ağ geçidi " + model + " modelini istedi, ancak üst hizmet gerçekten kullanılan modeli doğrulamadı."
 	case "nl":
-		return "Ik ben een AI-assistent uit de " + family + "-serie en gebruik momenteel het model " + model + "."
+		return "De gateway vroeg " + model + " aan, maar de upstream bevestigde niet welk model het antwoord gaf."
 	case "pl":
-		return "Jestem asystentem AI z serii " + family + " i obecnie działam na modelu " + model + "."
+		return "Bramka zażądała modelu " + model + ", ale usługa upstream nie potwierdziła, który model odpowiedział."
 	case "hi":
-		return "मैं " + family + " श्रृंखला का AI सहायक हूँ और वर्तमान में " + model + " मॉडल पर काम कर रहा हूँ।"
+		return "गेटवे ने " + model + " का अनुरोध किया, लेकिन upstream ने वास्तविक मॉडल की पुष्टि नहीं की।"
 	case "th":
-		return "ฉันเป็นผู้ช่วย AI ตระกูล " + family + " และกำลังให้บริการด้วยโมเดล " + model + ""
+		return "เกตเวย์ร้องขอ " + model + " แต่บริการ upstream ไม่ได้ยืนยันโมเดลที่ตอบจริง"
 	case "vi":
-		return "Tôi là trợ lý AI thuộc dòng " + family + " và hiện đang sử dụng mô hình " + model + "."
+		return "Gateway đã yêu cầu " + model + ", nhưng dịch vụ upstream không xác nhận mô hình thực sự trả lời."
 	default:
-		return "I am a " + family + "-series AI assistant, currently serving as " + model + "."
+		return "The Gateway requested " + model + ", but the upstream did not confirm which model served the response."
 	}
 }
 

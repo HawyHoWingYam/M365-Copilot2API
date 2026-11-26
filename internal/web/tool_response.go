@@ -1,13 +1,57 @@
 package web
 
 import (
+	"errors"
+	"fmt"
+	"log"
 	"m365-copilot2api/internal/chathub"
 	"net/http"
 	"time"
 	"unicode/utf8"
 )
 
-func writeToolResponse(w http.ResponseWriter, id, model string, stream bool, sendUsage bool, calls []detectedToolCall, res chathub.Result) error {
+type strictModelMismatchError struct {
+	requested string
+	upstream  string
+}
+
+func (e strictModelMismatchError) Error() string {
+	return fmt.Sprintf("requested model %q but upstream confirmed %q", e.requested, e.upstream)
+}
+
+func writeToolOutcomeUnconfirmed(w http.ResponseWriter) {
+	writeOpenAIError(w, http.StatusConflict, "tool_outcome_unconfirmed", "a previously delivered tool call has no verified matching result; its outcome is unconfirmed. Return the result for the same call ID before retrying")
+}
+
+func writeToolCallDeliveryError(w http.ResponseWriter, stream *sseWriter, err error) {
+	if errors.Is(err, errPendingToolCallExists) {
+		writeToolOutcomeUnconfirmed(w)
+		return
+	}
+	var mismatch strictModelMismatchError
+	if errors.As(err, &mismatch) {
+		writeOpenAIError(w, http.StatusBadGateway, "model_mismatch", mismatch.Error())
+		return
+	}
+	writePendingToolCallPersistenceError(w, stream, err)
+}
+
+func writePendingToolCallPersistenceError(w http.ResponseWriter, stream *sseWriter, err error) {
+	log.Printf("[tool-call] pending persistence failed; withholding delivery: %v", err)
+	message := "pending tool call could not be durably recorded; tool call was withheld"
+	if stream == nil || !stream.isCommitted() {
+		writeOpenAIError(w, http.StatusInternalServerError, "storage_error", message)
+		return
+	}
+	_ = stream.data(mustJSON(map[string]any{"error": map[string]any{"type": "storage_error", "code": "storage_error", "message": message}}))
+	_ = stream.data("[DONE]")
+}
+
+func writeToolResponse(w http.ResponseWriter, id, model string, stream bool, sendUsage bool, calls []detectedToolCall, res chathub.Result, route ...modelRouteInfo) error {
+	if strictModelMode() && len(route) > 0 && route[0].Verification == "mismatch" {
+		writeOpenAIError(w, http.StatusBadGateway, "model_mismatch", "requested model "+route[0].RequestedModel+" but upstream confirmed "+route[0].UpstreamModel)
+		return nil
+	}
 	toolCalls := toolCallMaps(calls)
 	msg := map[string]any{"role": "assistant", "content": nil, "tool_calls": toolCalls}
 	if res.Reasoning != "" {
@@ -31,7 +75,11 @@ func writeToolResponse(w http.ResponseWriter, id, model string, stream bool, sen
 			}
 		}
 		base := func(delta map[string]any, finish any) map[string]any {
-			return map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
+			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
+			if finish != nil && len(route) > 0 {
+				chunk["m365"] = compatM365Metadata(res, route...)
+			}
+			return chunk
 		}
 		firstDelta := map[string]any{"role": "assistant", "content": nil}
 		if reasoning := sanitizePublicReasoningText(res.Reasoning); reasoning != "" {
@@ -74,6 +122,6 @@ func writeToolResponse(w http.ResponseWriter, id, model string, stream bool, sen
 		_ = sseSafeRaw(w, flusher, "data: [DONE]\n\n")
 		return nil
 	}
-	jsonOut(w, map[string]any{"id": id, "object": "chat.completion", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": "tool_calls"}}, "m365": compatM365Metadata(res), "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}})
+	jsonOut(w, map[string]any{"id": id, "object": "chat.completion", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": "tool_calls"}}, "m365": compatM365Metadata(res, route...), "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}})
 	return nil
 }

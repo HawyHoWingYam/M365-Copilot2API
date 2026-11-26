@@ -160,13 +160,51 @@ func (l agentLedger) RouterContext() string {
 	return hint + "\nEVIDENCE_LEDGER: " + string(b)
 }
 func canonicalToolArguments(s string) string {
+	original := s
 	s = strings.TrimSpace(s)
-	var v any
-	if json.Unmarshal([]byte(s), &v) == nil {
-		b, _ := json.Marshal(v)
+	value, ok := decodeSafeToolArgument(s)
+	if !ok {
+		return original
+	}
+	value, ok = canonicalizeToolArgumentNumbers(value)
+	if !ok {
+		return original
+	}
+	b, err := json.Marshal(value)
+	if err == nil {
 		return string(b)
 	}
-	return s
+	return original
+}
+
+func canonicalizeToolArgumentNumbers(value any) (any, bool) {
+	switch value := value.(type) {
+	case json.Number:
+		canonical, ok := canonicalExactJSONNumber(string(value))
+		return json.Number(canonical), ok
+	case []any:
+		canonical := make([]any, len(value))
+		for i, item := range value {
+			var ok bool
+			canonical[i], ok = canonicalizeToolArgumentNumbers(item)
+			if !ok {
+				return nil, false
+			}
+		}
+		return canonical, true
+	case map[string]any:
+		canonical := make(map[string]any, len(value))
+		for key, item := range value {
+			var ok bool
+			canonical[key], ok = canonicalizeToolArgumentNumbers(item)
+			if !ok {
+				return nil, false
+			}
+		}
+		return canonical, true
+	default:
+		return value, true
+	}
 }
 
 func (l agentLedger) hasCompleted(name, args string) bool {

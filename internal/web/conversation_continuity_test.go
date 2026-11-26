@@ -28,13 +28,14 @@ type continuityIdentity struct {
 }
 
 type continuityFake struct {
-	mu          sync.Mutex
-	identities  []continuityIdentity
-	created     map[string]bool
-	deleteCount int
-	repairCount int
-	noToolCount int
-	deleteSeen  chan string
+	mu            sync.Mutex
+	identities    []continuityIdentity
+	created       map[string]bool
+	deleteCount   int
+	repairCount   int
+	noToolCount   int
+	multiFileMode bool
+	deleteSeen    chan string
 }
 
 func newContinuityFake() *continuityFake {
@@ -86,7 +87,7 @@ func (f *continuityFake) websocketHandler(w http.ResponseWriter, r *http.Request
 				f.repairCount++
 				f.mu.Unlock()
 			}
-			reply := continuityReply(text)
+			reply := f.reply(text)
 			if reply == "NO_TOOL_NEEDED" {
 				f.mu.Lock()
 				f.noToolCount++
@@ -105,7 +106,41 @@ func (f *continuityFake) websocketHandler(w http.ResponseWriter, r *http.Request
 	}
 }
 
+func (f *continuityFake) reply(prompt string) string {
+	if f.multiFileMode {
+		if strings.Contains(prompt, "You are a tool selection assistant") {
+			switch {
+			case !strings.Contains(strings.ToLower(prompt), "read readme.md and glossary.md"):
+				return "NO_TOOL_NEEDED"
+			case !strings.Contains(prompt, "README_RESULT"):
+				return `CALL_TOOL: read_file({"path":"README.md"})`
+			case !strings.Contains(prompt, "GLOSSARY_RESULT"):
+				return `CALL_TOOL: read_file({"path":"GLOSSARY.md"})`
+			default:
+				return "NO_TOOL_NEEDED"
+			}
+		}
+		if strings.Contains(strings.ToLower(prompt), "the previous response was the internal routing marker") && strings.Contains(prompt, "README_RESULT") && strings.Contains(prompt, "GLOSSARY_RESULT") {
+			if strings.Contains(prompt, "中文回答我") {
+				return "抱歉，我會用中文回答：README.md介紹專案；GLOSSARY.md定義領域術語。"
+			}
+			return "README.md介紹專案；GLOSSARY.md定義領域術語。"
+		}
+		if strings.Contains(prompt, "中文回答我") {
+			return "NO_TOOL_NEEDED"
+		}
+		if strings.Contains(strings.ToLower(prompt), "read readme.md and glossary.md") && strings.Contains(prompt, "README_RESULT") && strings.Contains(prompt, "GLOSSARY_RESULT") {
+			return "NO_TOOL_NEEDED"
+		}
+		return "MISSING ORIGINAL REQUEST OR TOOL RESULT"
+	}
+	return continuityReply(prompt)
+}
+
 func continuityReply(prompt string) string {
+	if strings.Contains(prompt, "temporary tool call regression") {
+		return `CALL_TOOL: update_order({"order_id":"SO-17","memo":"temporary"})`
+	}
 	if strings.Contains(prompt, "Repair this tool routing output") {
 		return `{"calls":[{"name":"get_order","arguments":{"order_id":"SO-17"}}]}`
 	}
@@ -345,6 +380,13 @@ func TestRouterConversationContinuityHandler(t *testing.T) {
 			if cacheCheck[0].conversationID == cacheCheck[1].conversationID {
 				t.Errorf("distinct explicit chat IDs reused one upstream conversation: %v", cacheCheck)
 			}
+			secondChatFollowup := append(append([]map[string]any{}, isolatedMessages...),
+				map[string]any{"role": "assistant", "content": "first answer"},
+				map[string]any{"role": "user", "content": "continue explicit chat"})
+			resumedSecondChat, _ := chat("explicit-chat-b", secondChatFollowup, false, "", "")
+			if resumedSecondChat != cacheCheck[1] {
+				t.Errorf("second explicit chat did not retain its own binding: first=%+v followup=%+v", cacheCheck[1], resumedSecondChat)
+			}
 
 			ownerMessages := []map[string]any{{"role": "system", "content": "persistent chat system"}, {"role": "user", "content": "persistent chat prompt"}}
 			owner, ownerAnswer := chat("temp-owner-chat", ownerMessages, false, "", "")
@@ -372,6 +414,205 @@ func TestRouterConversationContinuityHandler(t *testing.T) {
 			resumed, _ := chat("temp-owner-chat", followup, false, "", "")
 			if resumed != owner {
 				t.Errorf("persistent chat did not resume its original binding after temp turn: owner=%+v resumed=%+v", owner, resumed)
+			}
+
+			// Temporary sessions retain the pre-durability one-shot tool behavior:
+			// they may return a tool call, but must not consult or change persistent state.
+			const tempToolChat = "temp-owner-chat"
+			const cacheSentinel = "temporary-tool-cache-sentinel"
+			cacheMessages := []oaiMsg{{Role: "system", Content: "temporary cache system"}, {Role: "user", Content: "temporary tool call regression"}}
+			s.convCache.Store("continuity-account", "gpt-6.1-sol", &cachedConversation{ConversationID: cacheSentinel, SessionID: "temporary-tool-cache-session", SystemPrompt: systemPromptHash(cacheMessages), MessageCount: 0})
+			tempTenant := tenantFromRequest(tenantReq("continuity-key", "127.0.0.1", "temporary-tool-regression"))
+			persistentBefore, ok := s.sessionResolver.GetSession(tempTenant, tempToolChat)
+			if !ok {
+				t.Fatal("persistent owner chat missing before temporary tool request")
+			}
+			beforeSessions := len(s.sessionResolver.ListSessions())
+			s.userSessions.Put(tempTenant, "temporary-tool-user", "persistent-user-conversation", "persistent-user-session", "missing-account")
+			s.sessions.upsert(conversation{ID: "temporary-tool-session-key", AccountID: "missing-account", ConversationID: "persistent-key-conversation", SessionID: "persistent-key-session"})
+			for _, identityField := range []map[string]any{{"user": "temporary-tool-user"}, {"session_key": "temporary-tool-session-key"}} {
+				body := map[string]any{
+					"model": "gpt-6.1-sol", "messages": []map[string]any{{"role": "system", "content": "temporary cache system"}, {"role": "user", "content": "temporary tool call regression"}},
+					"tools": tools, "tool_choice": "auto", "stream": stream,
+					"metadata": map[string]any{"copilot_temp_session": true},
+				}
+				for key, value := range identityField {
+					body[key] = value
+				}
+				tempToolPayload, _ := json.Marshal(body)
+				fake.mu.Lock()
+				beforeTempUpstream := len(fake.identities)
+				fake.mu.Unlock()
+				tempToolRequest := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(tempToolPayload)))
+				tempToolRequest.Header.Set("Authorization", "Bearer continuity-key")
+				tempToolRequest.Header.Set("User-Agent", "temporary-tool-regression")
+				tempToolRequest.Header.Set(sessionHeaderName, tempToolChat)
+				tempToolResponse := httptest.NewRecorder()
+				s.openaiChat(tempToolResponse, tempToolRequest)
+				if tempToolResponse.Code != http.StatusOK {
+					t.Fatalf("temporary tool call %v status=%d, want 200; body=%s", identityField, tempToolResponse.Code, tempToolResponse.Body.String())
+				}
+				tempAssistant, _ := continuityClientResult(t, tempToolResponse, stream)
+				if len(tempAssistant.ToolCalls) != 1 {
+					t.Fatalf("temporary tool call was suppressed: assistant=%+v body=%s", tempAssistant, tempToolResponse.Body.String())
+				}
+				fake.mu.Lock()
+				var tempIdentity continuityIdentity
+				if len(fake.identities) > beforeTempUpstream {
+					tempIdentity = fake.identities[beforeTempUpstream]
+				}
+				fake.mu.Unlock()
+				if tempIdentity == (continuityIdentity{conversationID: persistentBefore.ConversationID, sessionID: persistentBefore.SessionID}) || tempIdentity.conversationID == cacheSentinel {
+					t.Errorf("temporary tool planning reused persistent conversation/cache identity: temp=%+v persistent=%+v", tempIdentity, persistentBefore)
+				}
+			}
+			persistentAfter, ok := s.sessionResolver.GetSession(tempTenant, tempToolChat)
+			if !ok || persistentAfter.ConversationID != persistentBefore.ConversationID || persistentAfter.SessionID != persistentBefore.SessionID {
+				t.Errorf("temporary tool call changed persistent chat binding: before=%+v after=%+v ok=%t", persistentBefore, persistentAfter, ok)
+			}
+			if got := len(s.sessionResolver.ListSessions()); got != beforeSessions {
+				t.Errorf("temporary tool call changed persistent bindings: before=%d after=%d", beforeSessions, got)
+			}
+			if got := s.convCache.Lookup("continuity-account", "gpt-6.1-sol"); got == nil || got.ConversationID != cacheSentinel {
+				t.Errorf("temporary tool call changed persistent conversation cache: got=%+v", got)
+			}
+		})
+	}
+}
+
+func TestRouterPreservesOriginalRequestAcrossLocalToolResults(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "non_stream", true: "stream"}[stream], func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("M365_MASTER_KEY", "multi-file-continuity-test-key")
+			t.Setenv("M365_SESSION_CACHE", filepath.Join(dir, "sessions.json"))
+			t.Setenv("M365_CONVERSATION_CACHE", filepath.Join(dir, "conversations.json"))
+			t.Setenv("M365_USER_SESSION_CACHE", filepath.Join(dir, "users.json"))
+			t.Setenv("M365_USAGE_LOG", filepath.Join(dir, "usage.jsonl"))
+			fake := newContinuityFake()
+			fake.multiFileMode = true
+			wsServer := httptest.NewTLSServer(http.HandlerFunc(fake.websocketHandler))
+			defer wsServer.Close()
+			dialer := &websocket.Dialer{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				NetDialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, wsServer.Listener.Addr().String())
+				},
+			}
+			client := &chathub.Client{HTTPHeader: make(http.Header), Dialer: dialer}
+			store, err := auth.OpenStore(filepath.Join(dir, "accounts.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Upsert(auth.TokenSet{
+				AccessToken: "synthetic-token", RefreshToken: "synthetic-refresh",
+				ExpiresAt: time.Now().Add(time.Hour), HomeOID: "multi-file-account", TenantID: "multi-file-tenant",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			settings := defaultRuntimeSettings()
+			settings.ToolPlanningMode = "router"
+			s := &Server{
+				tokens: store, accountPool: newAccountHealth(), accountConcurrency: newAccountConcurrency(), chat: client,
+				sessions: openSessionStore(), userSessions: openUserSessionStore(30 * time.Minute),
+				sessionResolver: openSessionResolver(), conversationManager: openConversationManager(),
+				settings: &settingsStore{v: settings}, convCache: newConversationCache(), contextAffinity: newContextAffinity(),
+				usage: &usageLog{Path: filepath.Join(dir, "usage.jsonl"), persist: &persistStore{flush: func() error { return nil }}},
+			}
+			healthPingMu.Lock()
+			healthPingSeen["multi-file-account"] = time.Now()
+			healthPingMu.Unlock()
+			t.Cleanup(func() {
+				healthPingMu.Lock()
+				delete(healthPingSeen, "multi-file-account")
+				healthPingMu.Unlock()
+			})
+
+			tools := []map[string]any{{"type": "function", "function": map[string]any{
+				"name": "read_file", "parameters": map[string]any{
+					"type": "object", "properties": map[string]any{"path": map[string]any{"type": "string"}},
+					"required": []string{"path"}, "additionalProperties": false,
+				},
+			}}}
+			messages := []map[string]any{{"role": "user", "content": "Read README.md and GLOSSARY.md, then explain both in Traditional Chinese."}}
+			var finalAnswer string
+			var chatBindings []continuityIdentity
+			var readPaths []string
+			for round := 0; round < 3; round++ {
+				payload, _ := json.Marshal(map[string]any{"model": "gpt-5.5", "messages": messages, "tools": tools, "tool_choice": "auto", "stream": stream})
+				r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(payload)))
+				r.Header.Set("Authorization", "Bearer multi-file-key")
+				r.Header.Set("User-Agent", "multi-file-continuity-test")
+				r.Header.Set(sessionHeaderName, "multi-file-chat")
+				fake.mu.Lock()
+				beforeRequests := len(fake.identities)
+				fake.mu.Unlock()
+				w := httptest.NewRecorder()
+				s.openaiChat(w, r)
+				if w.Code != http.StatusOK {
+					t.Fatalf("round %d status=%d body=%s", round, w.Code, w.Body.String())
+				}
+				fake.mu.Lock()
+				requestBindings := append([]continuityIdentity(nil), fake.identities[beforeRequests:]...)
+				fake.mu.Unlock()
+				chatBindings = append(chatBindings, requestBindings...)
+				assistant, answer := continuityClientResult(t, w, stream)
+				if len(assistant.ToolCalls) == 0 {
+					finalAnswer = answer
+					break
+				}
+				if len(assistant.ToolCalls) != 1 {
+					t.Fatalf("round %d returned %d tool calls, want one: %+v", round, len(assistant.ToolCalls), assistant.ToolCalls)
+				}
+				messages = append(messages, map[string]any{"role": "assistant", "content": nil, "tool_calls": assistant.ToolCalls})
+				call := assistant.ToolCalls[0]
+				id, _ := call["id"].(string)
+				fn, _ := call["function"].(map[string]any)
+				args, _ := fn["arguments"].(string)
+				var input struct {
+					Path string `json:"path"`
+				}
+				if err := json.Unmarshal([]byte(args), &input); err != nil {
+					t.Fatal(err)
+				}
+				readPaths = append(readPaths, input.Path)
+				result := map[string]string{"README.md": "README_RESULT: project overview", "GLOSSARY.md": "GLOSSARY_RESULT: domain terminology"}[input.Path]
+				if result == "" {
+					t.Fatalf("unexpected local read target %q", input.Path)
+				}
+				messages = append(messages, map[string]any{"role": "tool", "tool_call_id": id, "content": result})
+			}
+			uniqueBindings := map[continuityIdentity]bool{}
+			for _, binding := range chatBindings {
+				uniqueBindings[binding] = true
+			}
+			if len(chatBindings) < 3 || len(uniqueBindings) != 1 {
+				t.Fatalf("multi-file turns used %d upstream requests across %d bindings; final=%q tool_reads=%v", len(chatBindings), len(uniqueBindings), finalAnswer, readPaths)
+			}
+			if strings.Join(readPaths, ",") != "README.md,GLOSSARY.md" {
+				t.Fatalf("local tool reads=%v, want README.md and GLOSSARY.md", readPaths)
+			}
+			if !strings.Contains(finalAnswer, "README.md") || !strings.Contains(finalAnswer, "GLOSSARY.md") || !strings.Contains(finalAnswer, "介紹") || strings.Contains(finalAnswer, "MISSING") || isNoToolNeededResponse(finalAnswer) {
+				t.Fatalf("final answer did not use the original request and both local tool results: %q", finalAnswer)
+			}
+
+			messages = append(messages,
+				map[string]any{"role": "assistant", "content": finalAnswer},
+				map[string]any{"role": "user", "content": "啥，中文回答我把"},
+			)
+			payload, _ := json.Marshal(map[string]any{"model": "gpt-5.5", "messages": messages, "tools": tools, "tool_choice": "auto", "stream": stream})
+			r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(payload)))
+			r.Header.Set("Authorization", "Bearer multi-file-key")
+			r.Header.Set("User-Agent", "multi-file-continuity-test")
+			r.Header.Set(sessionHeaderName, "multi-file-chat")
+			w := httptest.NewRecorder()
+			s.openaiChat(w, r)
+			if w.Code != http.StatusOK {
+				t.Fatalf("language follow-up status=%d body=%s", w.Code, w.Body.String())
+			}
+			assistant, answer := continuityClientResult(t, w, stream)
+			if len(assistant.ToolCalls) != 0 || !strings.Contains(answer, "中文回答") || isNoToolNeededResponse(answer) {
+				t.Fatalf("language follow-up leaked router control or missed the user request: %q", answer)
 			}
 		})
 	}

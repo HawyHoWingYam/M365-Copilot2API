@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+func TestIsNoToolNeededResponse(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"NO_TOOL_NEEDED", true},
+		{"  no_tool_needed\n", true},
+		{"I do not need a tool.", false},
+		{"The marker NO_TOOL_NEEDED appeared in the document.", false},
+	} {
+		if got := isNoToolNeededResponse(tc.text); got != tc.want {
+			t.Errorf("isNoToolNeededResponse(%q)=%t, want %t", tc.text, got, tc.want)
+		}
+	}
+}
+
 func TestParseModelToolDecisionAutoAndParallel(t *testing.T) {
 	calls, ok := parseModelToolDecision(`{"calls":[{"name":"get_weather","arguments":{"city":"Beijing"}},{"name":"get_time","arguments":{"city":"Beijing"}}]}`, testTools(), "auto")
 	if !ok || len(calls) != 2 {

@@ -265,6 +265,7 @@ type Timestamps struct {
 type Result struct {
 	Text                      string
 	Reasoning                 string
+	ConfirmedModelID          string // Public model ID derived only from authoritative upstream response metadata.
 	ConversationID            string
 	SessionID                 string
 	RequestID                 string
@@ -369,9 +370,8 @@ func (c *Client) ChatWithReasoning(ctx context.Context, acc Account, req Request
 	})
 }
 
-// poolEligibleFor reports whether a request may take from (and return to)
-// the WebSocket connection pool. Only fresh requests without caller-supplied
-// conversation/session IDs qualify: pooled sockets carry random URL-bound IDs.
+// poolEligibleFor reports whether a fresh request may consume a prewarmed
+// WebSocket. Used sockets are closed, since their read loop cannot be safely reset.
 func poolEligibleFor(req Request) bool {
 	return req.ConversationID == "" && req.SessionID == ""
 }
@@ -389,12 +389,8 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		req.Tone = defaultTone
 	}
 	firstTurn := req.Started
-	// A pooled WebSocket was dialed with random conversation/session IDs, so
-	// it is only safe for a fresh request. Continuing an upstream conversation
-	// with mismatched URL-bound IDs completes immediately with no text
-	// (community PR #62/#86 finding). Fresh requests reuse; continuations dial.
-	// poolEligible also gates Return: only a fresh, healthy, completed request
-	// hands its connection back to the pool.
+	// A prewarmed socket has URL-bound random IDs, so it is not used for
+	// a continuation with explicit conversation/session IDs.
 	poolEligible := poolEligibleFor(req)
 	if poolEligible {
 		req.SessionID = uuid.NewString()
@@ -417,13 +413,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	}
 	phase := PhaseInit
 	_ = phase
-	attachCh := make(chan error, 1)
-	if len(req.Attachments) > 0 {
-		go func() { attachCh <- c.uploadAttachments(ctx, acc, req.ConversationID, req.Attachments) }()
-	}
 
 	dialStarted := time.Now()
 	var conn *websocket.Conn
+	var pooledURL string
 	var reused bool
 	phase = PhaseDial
 
@@ -432,12 +425,36 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 			// Continuation requests must dial fresh; skip pool Take entirely.
 		} else {
 			var poolErr error
-			conn, reused, poolErr = c.Pool.Take(ctx, acc.OID, acc.TID, wsURL)
+			conn, pooledURL, reused, poolErr = c.Pool.Take(ctx, acc.OID, acc.TID, wsURL)
 			if poolErr != nil {
 				if errors.Is(poolErr, context.Canceled) {
 					return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: poolErr}
 				}
 				return Result{}, wrapDialError(poolErr, 0, 0)
+			}
+			if reused {
+				pooled, parseErr := url.Parse(pooledURL)
+				if parseErr == nil {
+					query := pooled.Query()
+					sessionID := query.Get("X-SessionId")
+					conversationID := query.Get("ConversationId")
+					warmRequestID := query.Get("chatsessionid")
+					if sessionID != "" && conversationID != "" && warmRequestID != "" {
+						expectedURL, buildErr := BuildWSURLWithOptions(acc, sessionID, conversationID, warmRequestID, req.LicenseType, req.Scenario, req.DisableMemory)
+						if buildErr == nil && websocketURLWithoutToken(expectedURL) == pooledURL {
+							// The WebSocket URL owns these IDs; report and send the same identity.
+							req.SessionID, req.ConversationID, requestID, wsURL = sessionID, conversationID, warmRequestID, pooledURL
+						} else {
+							parseErr = fmt.Errorf("prewarmed ChatHub URL does not match request options")
+						}
+					} else {
+						parseErr = fmt.Errorf("prewarmed ChatHub URL is missing conversation identity")
+					}
+				}
+				if parseErr != nil {
+					_ = conn.Close()
+					conn, reused = nil, false
+				}
 			}
 			if reused {
 				go func() {
@@ -451,6 +468,10 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				}()
 			}
 		}
+	}
+	attachCh := make(chan error, 1)
+	if len(req.Attachments) > 0 {
+		go func() { attachCh <- c.uploadAttachments(ctx, acc, req.ConversationID, req.Attachments) }()
 	}
 	if conn == nil {
 		var resp *http.Response
@@ -495,26 +516,21 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		return conn.WriteMessage(msgType, data)
 	}
 
-	returnConn := false
 	var readerDone <-chan struct{}
 	defer func() {
-		if returnConn && conn != nil && c.Pool != nil && poolEligible {
-			if readerDone != nil {
-				_ = conn.SetReadDeadline(time.Now())
-				<-readerDone
-			}
-			_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			c.Pool.Return(acc.OID, acc.TID, conn)
-		} else if conn != nil {
-			conn.Close()
+		// Interrupting a Gorilla reader with a deadline permanently poisons it.
+		// Used chat sockets are closed; only never-used prewarmed sockets are pooled.
+		if conn != nil {
+			_ = conn.Close()
+		}
+		if readerDone != nil {
+			<-readerDone
 		}
 	}()
 
 	phase = PhaseUpload
 	if len(req.Attachments) > 0 {
 		if attachErr := <-attachCh; attachErr != nil {
-			returnConn = false
 			return Result{}, fmt.Errorf("upload attachment: %w", attachErr)
 		}
 	}
@@ -524,14 +540,12 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 
 	if !reused {
 		if err := wsWrite(websocket.TextMessage, []byte(`{"protocol":"json","version":1}`+rs)); err != nil {
-			returnConn = false
 			if errors.Is(err, context.Canceled) {
 				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
 			}
 			return Result{}, &DialError{Status: 0, Kind: "WS_HANDSHAKE", cause: fmt.Errorf("handshake send: %w", err)}
 		}
 		if _, _, err := conn.ReadMessage(); err != nil {
-			returnConn = false
 			if errors.Is(err, context.Canceled) {
 				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
 			}
@@ -558,7 +572,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	payloadSentAt := time.Now()
 	ts := Timestamps{RequestSent: payloadSentAt.UTC().Format(time.RFC3339Nano)}
 	if err := wsWrite(websocket.TextMessage, []byte(payload)); err != nil {
-		returnConn = false
 		if errors.Is(err, context.Canceled) {
 			return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: err}
 		}
@@ -730,11 +743,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		var read wsRead
 		select {
 		case <-firstTokenTimeout:
-			returnConn = false
 			_ = conn.Close()
 			return Result{}, ErrFirstTokenTimeout
 		case <-ctx.Done():
-			returnConn = false
 			_ = conn.Close()
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: ctx.Err()}
@@ -743,19 +754,16 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		case r, ok := <-readCh:
 			if !ok {
 				if ctx.Err() != nil {
-					returnConn = false
 					if errors.Is(ctx.Err(), context.Canceled) {
 						return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: ctx.Err()}
 					}
 					return Result{}, &DialError{Status: 0, Kind: "WS_READ_TIMEOUT", cause: ctx.Err()}
 				}
-				returnConn = false
 				return Result{}, fmt.Errorf("ws read before completion: %w", io.ErrUnexpectedEOF)
 			}
 			read = r
 		}
 		if read.err != nil {
-			returnConn = false
 			if errors.Is(read.err, context.Canceled) {
 				return Result{}, &DialError{Status: 0, Kind: "CLIENT_CANCELED", cause: fmt.Errorf("ws read before completion: %w", read.err)}
 			}
@@ -809,7 +817,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						beforeTools := len(seenStreamTools)
 						for _, ev := range extractToolEvents(arg, seenStreamTools) {
 							if err := onEvent(ev); err != nil {
-								returnConn = false
 								return Result{}, err
 							}
 						}
@@ -825,7 +832,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						ev.Raw = eventRaw(arg)
 						if ev.Kind != "text" && onEvent != nil {
 							if err := onEvent(ev); err != nil {
-								returnConn = false
 								return Result{}, err
 							}
 						}
@@ -948,7 +954,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 								// ChatHub often sends the first visible text as a full snapshot,
 								// followed by cursor deltas. Emit only the unseen suffix.
 								if err := emitSnapshot(text); err != nil {
-									returnConn = false
 									return Result{}, err
 								}
 							}
@@ -983,15 +988,12 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					if res, ok := item["result"].(map[string]any); ok {
 						rawResult, _ = res["value"].(string)
 						if imageLimitDetected(rawResult) {
-							returnConn = false
 							return Result{}, ErrImageLimit
 						}
 						if rateLimited(rawResult) {
-							returnConn = false
 							return Result{}, ErrRateLimitNotice
 						}
 						if contentPolicyDetected(rawResult) {
-							returnConn = false
 							return Result{}, ErrOffensiveContent
 						}
 						if mi, ok := res["meteringInformation"]; ok && mi != nil {
@@ -1000,15 +1002,12 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						if msg, ok := res["message"].(string); ok {
 							final = msg
 							if imageLimitDetected(final) {
-								returnConn = false
 								return Result{}, ErrImageLimit
 							}
 							if rateLimited(final) {
-								returnConn = false
 								return Result{}, ErrRateLimitNotice
 							}
 							if IsContentPolicyBlock(final) {
-								returnConn = false
 								return Result{}, ErrOffensiveContent
 							}
 						}
@@ -1020,7 +1019,6 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 
 			if int(t) == 3 {
 				if errObj, ok := obj["error"].(map[string]any); ok {
-					returnConn = false
 					return Result{}, fmt.Errorf("chathub completion error: %v", errObj)
 				}
 				phase = PhaseCompleted
@@ -1031,42 +1029,29 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 				// handler already rejects notice finals, so this only fires
 				// on frame-order anomalies.
 				if rateLimited(final) {
-					returnConn = false
 					return Result{}, ErrRateLimitNotice
 				}
 				text, ferr := finalizeText(streamed.String(), final, skippedSnapshots, emitDelta)
 				if ferr != nil {
-					returnConn = false
 					return Result{}, ferr
 				}
 				if text == "" {
 					text = strings.Join(deltas, "")
 				}
 				if imageLimitDetected(text) {
-					returnConn = false
 					return Result{}, ErrImageLimit
 				}
 				if rateLimited(text) {
-					returnConn = false
 					return Result{}, ErrRateLimitNotice
 				}
 				if text == "" {
-					returnConn = false
 					return Result{}, ErrEmptyCompletion
 				}
 				if offense != "" {
-					returnConn = false
 					return Result{}, ErrOffensiveContent
 				}
 				if IsContentPolicyBlock(text) {
-					returnConn = false
 					return Result{}, ErrOffensiveContent
-				}
-				// Healthy completion: hand the fresh-request connection back to
-				// the pool instead of closing it. The deferred closer respects
-				// poolEligible so continuation dials are never pooled.
-				if poolEligible {
-					returnConn = true
 				}
 				result := Result{
 					Text:                      text,
@@ -1176,6 +1161,18 @@ func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, li
 	// Gorilla/url will encode " to %22 which MS accepts.
 	u := fmt.Sprintf("%s/%s@%s?%s", wsBase, acc.OID, acc.TID, q.Encode())
 	return u, nil
+}
+
+// websocketURLWithoutToken keeps pooled identity without retaining its bearer token.
+func websocketURLWithoutToken(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	q.Del("access_token")
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // downloadClient returns an HTTP client used only for fetching remote image

@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +20,12 @@ import (
 
 // sessionBinding 璁板綍涓€娆″唴瀹归敭澶嶇敤鐨勪細璇濄€侷dentity 瀛楁锛圛P/user锛変粎浣?
 // 璇婃柇鍏冩暟鎹繚鐣欙紝鍖归厤鍒ゅ畾鍙緷璧栦笂涓嬫枃鍐呭锛岃 Resolve 鐨勫唴瀹归敭閫昏緫銆?
+type pendingToolCall struct {
+	CallID    string `json:"callId"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
 type sessionBinding struct {
 	SessionID      string    `json:"sessionId"`
 	ConversationID string    `json:"conversationId"`
@@ -29,7 +37,8 @@ type sessionBinding struct {
 	ContextFinger  string    `json:"contextFinger,omitempty"`
 	// ContextHistory 鎸佷箙鍖栦繚瀛樻渶杩戜竴娆″崗璁殑瀹屾暣娑堟伅锛屼緵閲嶅惎鍚庣户缁仛
 	// 鍐呭鍓嶇紑鍖归厤锛岄伩鍏嶈繘绋嬮噸鍚鑷存墍鏈変細璇濋敭鍏ㄩ儴澶辨晥銆?
-	ContextHistory []oaiMsg `json:"contextHistory,omitempty"`
+	ContextHistory   []oaiMsg          `json:"contextHistory,omitempty"`
+	PendingToolCalls []pendingToolCall `json:"pendingToolCalls,omitempty"`
 	// Tenant isolates a binding to the API key that created it. Every read,
 	// match, resume, and delete is scoped to the caller's tenant so one key can
 	// never touch another key's conversations. An empty tenant marks a legacy
@@ -39,12 +48,14 @@ type sessionBinding struct {
 	// ExplicitID is the client-supplied X-M365-Session-Id. It is namespaced per
 	// tenant via byExplicit so two tenants may use the same id without colliding.
 	ExplicitID string `json:"explicitId,omitempty"`
+	SessionKey string `json:"sessionKey,omitempty"`
 }
 
 type sessionResolver struct {
 	mu          sync.Mutex
 	path        string
 	sessions    map[string]sessionBinding
+	inFlight    map[string]struct{}
 	byExplicit  map[string]string // explicitID -> sessionID
 	byUserField map[string]string // userField -> sessionID
 	byIPFinger  map[string]string // ipFingerprint -> sessionID
@@ -89,6 +100,7 @@ func openSessionResolver() *sessionResolver {
 	sr := &sessionResolver{
 		path:        path,
 		sessions:    map[string]sessionBinding{},
+		inFlight:    map[string]struct{}{},
 		byExplicit:  map[string]string{},
 		byUserField: map[string]string{},
 		byIPFinger:  map[string]string{},
@@ -505,8 +517,8 @@ func messagesEqual(a, b oaiMsg) bool {
 	return len(a.ToolCalls) == len(b.ToolCalls)
 }
 
-// toolCallEqual 比较 name 与 arguments，忽略 ID：同一段工具调用重放时
-// ID 由客户端重新生成，不应影响会话键。
+// toolCallEqual ignores replay-generated IDs and canonicalizes unambiguous JSON
+// object arguments; all other argument text must match byte-for-byte.
 func toolCallEqual(x, y map[string]any) bool {
 	xFunc, _ := x["function"].(map[string]any)
 	yFunc, _ := y["function"].(map[string]any)
@@ -517,12 +529,340 @@ func toolCallEqual(x, y map[string]any) bool {
 	}
 	xa, _ := xFunc["arguments"].(string)
 	ya, _ := yFunc["arguments"].(string)
-	return xa == ya
+	if xa == ya {
+		return true
+	}
+	return toolArgumentsEqual(xa, ya, true)
+}
+
+// shortcut: arguments over 64 KiB remain byte-exact in resolver matching and pending reconciliation; raise only if large reformatted calls must match.
+const maxToolArgumentNormalizationBytes = 64 << 10
+
+func toolArgumentsEqual(a, b string, objectOnly bool) bool {
+	if len(a) > maxToolArgumentNormalizationBytes || len(b) > maxToolArgumentNormalizationBytes {
+		return false
+	}
+	x, xOK := decodeSafeToolArgument(a)
+	y, yOK := decodeSafeToolArgument(b)
+	if !xOK || !yOK {
+		return false
+	}
+	if objectOnly {
+		if _, ok := x.(map[string]any); !ok {
+			return false
+		}
+		if _, ok := y.(map[string]any); !ok {
+			return false
+		}
+	}
+	return structuredJSONValuesEqual(x, y)
+}
+
+func decodeSafeToolArgument(raw string) (any, bool) {
+	if !json.Valid([]byte(raw)) || hasUnpairedEscapedSurrogate(raw) {
+		return nil, false
+	}
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.UseNumber()
+	return decodeUniqueJSONValue(decoder)
+}
+
+func structuredJSONValuesEqual(a, b any) bool {
+	switch x := a.(type) {
+	case map[string]any:
+		y, ok := b.(map[string]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for key, value := range x {
+			other, exists := y[key]
+			if !exists || !structuredJSONValuesEqual(value, other) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		y, ok := b.([]any)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !structuredJSONValuesEqual(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case json.Number:
+		y, ok := b.(json.Number)
+		if !ok {
+			return false
+		}
+		xCanonical, xOK := canonicalExactJSONNumber(string(x))
+		yCanonical, yOK := canonicalExactJSONNumber(string(y))
+		return xOK && yOK && xCanonical == yCanonical
+	default:
+		return reflect.DeepEqual(a, b)
+	}
+}
+
+func canonicalExactJSONNumber(raw string) (string, bool) {
+	mantissa := raw
+	exponentText := ""
+	if index := strings.IndexAny(raw, "eE"); index >= 0 {
+		mantissa, exponentText = raw[:index], raw[index+1:]
+	}
+	negative := strings.HasPrefix(mantissa, "-")
+	if negative {
+		mantissa = mantissa[1:]
+	}
+	fractionDigits := 0
+	if index := strings.IndexByte(mantissa, '.'); index >= 0 {
+		fractionDigits = len(mantissa) - index - 1
+		mantissa = mantissa[:index] + mantissa[index+1:]
+	}
+	digits := strings.TrimLeft(mantissa, "0")
+	if digits == "" {
+		return "0", true
+	}
+	trailingZeros := len(digits) - len(strings.TrimRight(digits, "0"))
+	digits = digits[:len(digits)-trailingZeros]
+
+	// Keep the exponent input-sized; never expand powers of ten.
+	var exponent, adjustment big.Int
+	if exponentText != "" {
+		if _, ok := exponent.SetString(exponentText, 10); !ok {
+			return "", false
+		}
+	}
+	adjustment.SetInt64(int64(fractionDigits))
+	exponent.Sub(&exponent, &adjustment)
+	adjustment.SetInt64(int64(trailingZeros))
+	exponent.Add(&exponent, &adjustment)
+	if negative {
+		digits = "-" + digits
+	}
+	return digits + "e" + exponent.String(), true
+}
+
+func hasUnpairedEscapedSurrogate(raw string) bool {
+	for i := 0; i < len(raw); {
+		if raw[i] != '"' {
+			i++
+			continue
+		}
+		i++
+		for i < len(raw) && raw[i] != '"' {
+			if raw[i] != '\\' {
+				i++
+				continue
+			}
+			if raw[i+1] != 'u' {
+				i += 2
+				continue
+			}
+			code := escapedCodeUnit(raw[i+2 : i+6])
+			if code >= 0xd800 && code <= 0xdbff {
+				if i+12 > len(raw) || raw[i+6] != '\\' || raw[i+7] != 'u' {
+					return true
+				}
+				low := escapedCodeUnit(raw[i+8 : i+12])
+				if low < 0xdc00 || low > 0xdfff {
+					return true
+				}
+				i += 12
+				continue
+			}
+			if code >= 0xdc00 && code <= 0xdfff {
+				return true
+			}
+			i += 6
+		}
+		i++
+	}
+	return false
+}
+
+func escapedCodeUnit(raw string) uint16 {
+	var value uint16
+	for i := 0; i < len(raw); i++ {
+		value <<= 4
+		switch c := raw[i]; {
+		case c >= '0' && c <= '9':
+			value |= uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			value |= uint16(c-'a') + 10
+		default:
+			value |= uint16(c-'A') + 10
+		}
+	}
+	return value
+}
+
+func decodeUniqueJSONValue(decoder *json.Decoder) (any, bool) {
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, false
+	}
+	delimiter, ok := token.(json.Delim)
+	if !ok {
+		return token, true
+	}
+	switch delimiter {
+	case '{':
+		value := make(map[string]any)
+		for decoder.More() {
+			keyToken, err := decoder.Token()
+			if err != nil {
+				return nil, false
+			}
+			key, ok := keyToken.(string)
+			if !ok {
+				return nil, false
+			}
+			if _, exists := value[key]; exists {
+				return nil, false
+			}
+			child, ok := decodeUniqueJSONValue(decoder)
+			if !ok {
+				return nil, false
+			}
+			value[key] = child
+		}
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim('}') {
+			return nil, false
+		}
+		return value, true
+	case '[':
+		value := make([]any, 0)
+		for decoder.More() {
+			child, ok := decodeUniqueJSONValue(decoder)
+			if !ok {
+				return nil, false
+			}
+			value = append(value, child)
+		}
+		closing, err := decoder.Token()
+		if err != nil || closing != json.Delim(']') {
+			return nil, false
+		}
+		return value, true
+	default:
+		return nil, false
+	}
+}
+
+var (
+	errPendingToolCallExists         = fmt.Errorf("chat already has an unresolved pending tool call")
+	errPendingToolOutcomeUnconfirmed = fmt.Errorf("pending tool outcome is unconfirmed")
+)
+
+// BeginRequestChat reserves all tenant-scoped aliases for one request atomically.
+// Bindings are revalidated under sr.mu; request-supplied IDs alone never grant access
+// to a binding, but can still serialize retries using that same unowned identifier.
+func (sr *sessionResolver) BeginRequestChat(tenant, explicitID, conversationID, sessionID, sessionKey, user string, bindings ...sessionBinding) (func(), bool) {
+	if tenant == "" {
+		return func() {}, true
+	}
+	sr.mu.Lock()
+	keys := make(map[string]struct{})
+	add := func(kind, value string) {
+		if value != "" {
+			keys[chatFlightKey(tenant, kind, value)] = struct{}{}
+		}
+	}
+	add("explicit", explicitID)
+	add("conversation", conversationID)
+	add("session", sessionID)
+	add("session-key", sessionKey)
+	if explicitID == "" {
+		add("user", user)
+	}
+	if explicitID != "" {
+		if id, ok := sr.byExplicit[explicitKey(tenant, explicitID)]; ok {
+			if sess, ok := sr.sessions[id]; ok && sess.Tenant == tenant {
+				bindings = append(bindings, sess)
+			}
+		}
+	}
+	for _, candidate := range bindings {
+		sess, ok := sr.sessions[candidate.SessionID]
+		if !ok || sess.Tenant != tenant {
+			continue
+		}
+		add("session", sess.SessionID)
+		add("conversation", sess.ConversationID)
+		add("explicit", sess.ExplicitID)
+		add("session-key", sess.SessionKey)
+		if sess.ExplicitID == "" {
+			add("user", sess.UserField)
+		}
+	}
+	if len(keys) == 0 {
+		sr.mu.Unlock()
+		return func() {}, true
+	}
+	if sr.inFlight == nil {
+		sr.inFlight = make(map[string]struct{})
+	}
+	if len(sr.inFlight)+len(keys) > defaultMaxSessions*5 {
+		sr.mu.Unlock()
+		return nil, false
+	}
+	for key := range keys {
+		if _, exists := sr.inFlight[key]; exists {
+			sr.mu.Unlock()
+			return nil, false
+		}
+	}
+	for key := range keys {
+		sr.inFlight[key] = struct{}{}
+	}
+	sr.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			sr.mu.Lock()
+			for key := range keys {
+				delete(sr.inFlight, key)
+			}
+			sr.mu.Unlock()
+		})
+	}, true
+}
+
+func chatFlightKey(tenant, kind, id string) string {
+	return tenant + "\x00" + kind + ":" + id
+}
+
+// BeginExplicitChat is retained for callers that only have an explicit chat id.
+func (sr *sessionResolver) BeginExplicitChat(tenant, explicitID string) (func(), bool) {
+	return sr.BeginRequestChat(tenant, explicitID, "", "", "", "")
 }
 
 func (sr *sessionResolver) Bind(sessionID, conversationID, accountID string, body *oaiReq, assistantText string, r *http.Request) {
+	_ = sr.bind(sessionID, conversationID, accountID, body, assistantText, nil, r)
+}
+
+func (sr *sessionResolver) BindPendingToolCalls(sessionID, conversationID, accountID string, body *oaiReq, calls []detectedToolCall, r *http.Request) error {
+	if len(calls) == 0 {
+		return nil
+	}
+	pending := make([]pendingToolCall, 0, len(calls))
+	for _, call := range calls {
+		pending = append(pending, pendingToolCall{
+			CallID:    call.ID,
+			Name:      call.Name,
+			Arguments: string(call.Arguments),
+		})
+	}
+	sr.persist.writeMu.Lock()
+	defer sr.persist.writeMu.Unlock()
+	return sr.bind(sessionID, conversationID, accountID, body, "", pending, r)
+}
+
+func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, body *oaiReq, assistantText string, pending []pendingToolCall, r *http.Request) error {
 	sr.mu.Lock()
-	defer sr.mu.Unlock()
 	sr.evictLocked()
 
 	tenant := tenantFromRequest(r)
@@ -556,10 +896,41 @@ func (sr *sessionResolver) Bind(sessionID, conversationID, accountID string, bod
 	}
 	if targetKey != "" {
 		sess := sr.sessions[targetKey]
+		if pending != nil && len(sess.PendingToolCalls) > 0 {
+			sr.mu.Unlock()
+			return errPendingToolCallExists
+		}
+		if pending == nil && len(sess.PendingToolCalls) > 0 {
+			sess.LastUsedAt = now
+			if body.User != "" {
+				sess.UserField = body.User
+			}
+			if body.SessionKey != "" {
+				sess.SessionKey = body.SessionKey
+			}
+			sess.IPFingerprint = clientIPFingerprint(r)
+			sess.ContextFinger = contextFingerprint(history)
+			sess.ContextHistory = history
+			sr.sessions[targetKey] = sess
+			sr.reindexLocked(sess)
+			sr.persist.markDirty()
+			sr.mu.Unlock()
+			return nil
+		}
+		var before *sessionBinding
+		if pending != nil {
+			previous := cloneSessionBinding(sess)
+			before = &previous
+		}
 		sess.ConversationID = conversationID
 		sess.AccountID = accountID
 		sess.LastUsedAt = now
-		sess.UserField = body.User
+		if body.User != "" {
+			sess.UserField = body.User
+		}
+		if body.SessionKey != "" {
+			sess.SessionKey = body.SessionKey
+		}
 		sess.IPFingerprint = clientIPFingerprint(r)
 		sess.ContextFinger = contextFingerprint(history)
 		sess.ContextHistory = history
@@ -567,35 +938,272 @@ func (sr *sessionResolver) Bind(sessionID, conversationID, accountID string, bod
 		if explicitID != "" {
 			sess.ExplicitID = explicitID
 		}
+		sess.PendingToolCalls = append(sess.PendingToolCalls, pending...)
 		sr.sessions[targetKey] = sess
 		sr.reindexLocked(sess)
-		sr.persist.markDirty()
-		return
+		if pending == nil {
+			sr.persist.markDirty()
+			sr.mu.Unlock()
+			return nil
+		}
+		after := cloneSessionBinding(sess)
+		sr.mu.Unlock()
+		return sr.flushPendingLocked(func() {
+			sr.rollbackPendingToolCalls(targetKey, before, after, pending)
+		})
 	}
 	if sessionID == "" {
 		sessionID = uuid.NewString()
 	}
 	sess := sessionBinding{
-		SessionID:      sessionID,
-		ConversationID: conversationID,
-		AccountID:      accountID,
-		CreatedAt:      now,
-		LastUsedAt:     now,
-		IPFingerprint:  clientIPFingerprint(r),
-		UserField:      body.User,
-		ContextFinger:  contextFingerprint(history),
-		ContextHistory: history,
-		Tenant:         tenant,
-		ExplicitID:     explicitID,
+		SessionID:        sessionID,
+		ConversationID:   conversationID,
+		AccountID:        accountID,
+		CreatedAt:        now,
+		LastUsedAt:       now,
+		IPFingerprint:    clientIPFingerprint(r),
+		UserField:        body.User,
+		ContextFinger:    contextFingerprint(history),
+		ContextHistory:   history,
+		PendingToolCalls: pending,
+		Tenant:           tenant,
+		ExplicitID:       explicitID,
+		SessionKey:       body.SessionKey,
 	}
 	sr.reindexLocked(sess)
-	sr.persist.markDirty()
+	if pending == nil {
+		sr.persist.markDirty()
+		sr.mu.Unlock()
+		return nil
+	}
+	after := cloneSessionBinding(sess)
+	sr.mu.Unlock()
+	return sr.flushPendingLocked(func() {
+		sr.rollbackPendingToolCalls(sessionID, nil, after, pending)
+	})
+}
+
+// flushPendingLocked runs while persist.writeMu is held so no background flush
+// can make an undelivered reservation durable before rollback completes.
+func (sr *sessionResolver) flushPendingLocked(rollback func()) error {
+	if sr.persist.flush == nil {
+		return nil
+	}
+	if err := sr.persist.flush(); err != nil {
+		sr.persist.dirtyMu.Lock()
+		sr.persist.dirty = true
+		sr.persist.dirtyMu.Unlock()
+		rollback()
+		return err
+	}
+	return nil
+}
+
+func cloneSessionBinding(sess sessionBinding) sessionBinding {
+	sess.ContextHistory = cloneMessages(sess.ContextHistory)
+	sess.PendingToolCalls = append([]pendingToolCall(nil), sess.PendingToolCalls...)
+	return sess
+}
+
+func (sr *sessionResolver) rollbackPendingToolCalls(key string, before *sessionBinding, after sessionBinding, reserved []pendingToolCall) {
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	current, ok := sr.sessions[key]
+	if !ok || current.SessionID != after.SessionID || current.Tenant != after.Tenant {
+		return
+	}
+	if reflect.DeepEqual(current, after) {
+		sr.dropLocked(key, current)
+		if before != nil {
+			sr.reindexLocked(*before)
+		}
+		return
+	}
+	current.PendingToolCalls = removePendingToolCalls(current.PendingToolCalls, reserved)
+	sr.sessions[key] = current
+}
+
+func removePendingToolCalls(current, reserved []pendingToolCall) []pendingToolCall {
+	out := append([]pendingToolCall(nil), current...)
+	for _, remove := range reserved {
+		for i, candidate := range out {
+			if candidate == remove {
+				copy(out[i:], out[i+1:])
+				out = out[:len(out)-1]
+				break
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func pendingEchoMissingResult(binding sessionBinding, messages []oaiMsg) bool {
+	if len(binding.PendingToolCalls) == 0 {
+		return false
+	}
+	pendingIDs := make(map[string]bool, len(binding.PendingToolCalls))
+	for _, call := range binding.PendingToolCalls {
+		pendingIDs[call.CallID] = true
+	}
+	results := make(map[string]bool)
+	for _, msg := range messages {
+		if msg.Role == "tool" {
+			results[msg.ToolCallID] = true
+		}
+	}
+	for _, msg := range messages {
+		if msg.Role != "assistant" {
+			continue
+		}
+		for _, call := range msg.ToolCalls {
+			id, _ := call["id"].(string)
+			if pendingIDs[id] && !results[id] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pendingToolArgumentsEqual(a, b string) bool {
+	if a == b {
+		return true
+	}
+	return toolArgumentsEqual(a, b, false)
+}
+
+// ReconcileExplicitPendingToolCalls clears only calls whose exact ID, tool identity,
+// arguments, and matching client result are present in the same owned explicit chat.
+// Unresolved calls remain durable and stop the request before model planning.
+func (sr *sessionResolver) ReconcileExplicitPendingToolCalls(tenant, explicitID string, messages []oaiMsg) error {
+	return sr.reconcilePendingToolCalls(tenant, explicitID, true, messages)
+}
+
+func (sr *sessionResolver) ReconcileResolvedPendingToolCalls(tenant, sessionID string, messages []oaiMsg) error {
+	return sr.reconcilePendingToolCalls(tenant, sessionID, false, messages)
+}
+
+func (sr *sessionResolver) reconcilePendingToolCalls(tenant, chatID string, explicit bool, messages []oaiMsg) error {
+	if tenant == "" || chatID == "" {
+		return nil
+	}
+	sr.persist.writeMu.Lock()
+	defer sr.persist.writeMu.Unlock()
+
+	sr.mu.Lock()
+	var key string
+	var sess sessionBinding
+	var ok bool
+	if explicit {
+		key, ok = sr.byExplicit[explicitKey(tenant, chatID)]
+		if ok {
+			sess, ok = sr.sessions[key]
+			ok = ok && sess.Tenant == tenant && sess.ExplicitID == chatID
+		}
+	} else {
+		sess, ok = sr.lookupForTenantLocked(tenant, chatID)
+		key = sess.SessionID
+	}
+	if !ok || len(sess.PendingToolCalls) == 0 {
+		sr.mu.Unlock()
+		return nil
+	}
+	echoes := make(map[string]pendingToolCall)
+	results := make(map[string]string)
+	for _, msg := range messages {
+		if msg.Role == "assistant" {
+			for _, raw := range msg.ToolCalls {
+				id, _ := raw["id"].(string)
+				fn, _ := raw["function"].(map[string]any)
+				name, _ := fn["name"].(string)
+				args, _ := fn["arguments"].(string)
+				if id != "" {
+					echoes[id] = pendingToolCall{CallID: id, Name: name, Arguments: args}
+				}
+			}
+		} else if msg.Role == "tool" && msg.ToolCallID != "" {
+			results[msg.ToolCallID] = msg.Name
+		}
+	}
+	resolved := make([]pendingToolCall, 0, len(sess.PendingToolCalls))
+	unresolved := make([]pendingToolCall, 0, len(sess.PendingToolCalls))
+	for _, pending := range sess.PendingToolCalls {
+		echo, echoed := echoes[pending.CallID]
+		toolName, hasResult := results[pending.CallID]
+		if echoed && hasResult && echo.Name == pending.Name && pendingToolArgumentsEqual(echo.Arguments, pending.Arguments) && (toolName == "" || toolName == pending.Name) {
+			resolved = append(resolved, pending)
+		} else {
+			unresolved = append(unresolved, pending)
+		}
+	}
+	if len(resolved) == 0 {
+		sr.mu.Unlock()
+		return errPendingToolOutcomeUnconfirmed
+	}
+	before := append([]pendingToolCall(nil), sess.PendingToolCalls...)
+	sess.PendingToolCalls = unresolved
+	sr.sessions[key] = sess
+	sr.mu.Unlock()
+
+	if sr.persist.flush != nil {
+		if err := sr.persist.flush(); err != nil {
+			sr.persist.dirtyMu.Lock()
+			sr.persist.dirty = true
+			sr.persist.dirtyMu.Unlock()
+			sr.mu.Lock()
+			if current, exists := sr.sessions[key]; exists && current.SessionID == sess.SessionID && current.Tenant == tenant {
+				current.PendingToolCalls = before
+				sr.sessions[key] = current
+			}
+			sr.mu.Unlock()
+			return err
+		}
+	}
+	if len(unresolved) > 0 {
+		return errPendingToolOutcomeUnconfirmed
+	}
+	return nil
 }
 
 func (sr *sessionResolver) GetSession(tenant, sessionID string) (sessionBinding, bool) {
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
 	return sr.lookupForTenantLocked(tenant, sessionID)
+}
+
+func (sr *sessionResolver) GetConversationForTenant(tenant, conversationID string) (sessionBinding, bool) {
+	if tenant == "" || conversationID == "" {
+		return sessionBinding{}, false
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	for _, sess := range sr.sessions {
+		if sess.Tenant == tenant && sess.ConversationID == conversationID {
+			return cloneSessionBinding(sess), true
+		}
+	}
+	return sessionBinding{}, false
+}
+
+func (sr *sessionResolver) GetSessionKeyForTenant(tenant, key string) (sessionBinding, bool) {
+	if tenant == "" || key == "" {
+		return sessionBinding{}, false
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	var match sessionBinding
+	for _, sess := range sr.sessions {
+		if sess.Tenant == tenant && sess.SessionKey == key && (match.SessionID == "" || sess.LastUsedAt.After(match.LastUsedAt)) {
+			match = sess
+		}
+	}
+	if match.SessionID == "" {
+		return sessionBinding{}, false
+	}
+	return cloneSessionBinding(match), true
 }
 
 // lookupForTenantLocked resolves a client-facing id (either the raw SessionID

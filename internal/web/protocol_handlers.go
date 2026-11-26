@@ -3,9 +3,11 @@ package web
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -91,6 +93,7 @@ type pipeResponseWriter struct {
 	h      http.Header
 	w      *io.PipeWriter
 	status int
+	body   bytes.Buffer
 }
 
 func (p *pipeResponseWriter) Header() http.Header { return p.h }
@@ -103,13 +106,19 @@ func (p *pipeResponseWriter) Write(b []byte) (int, error) {
 	if p.status == 0 {
 		p.status = 200
 	}
+	if remaining := (64 << 10) - p.body.Len(); remaining > 0 {
+		if remaining > len(b) {
+			remaining = len(b)
+		}
+		_, _ = p.body.Write(b[:remaining])
+	}
 	return p.w.Write(b)
 }
 func (p *pipeResponseWriter) Flush() {}
 
 // streamResponsesAdapter converts the internal OpenAI SSE incrementally instead
 // of buffering the entire completion in httptest.ResponseRecorder.
-func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string) {
+func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string, handlers ...http.HandlerFunc) {
 	o.Stream = true
 	b, _ := json.Marshal(o)
 	r2 := r.Clone(r.Context())
@@ -117,34 +126,50 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	r2.Body = io.NopCloser(bytes.NewReader(b))
 	r2.ContentLength = int64(len(b))
 	pr, pw := io.Pipe()
+	defer pr.Close()
+	stopCancellation := context.AfterFunc(r.Context(), func() { _ = pr.CloseWithError(r.Context().Err()) })
+	defer stopCancellation()
 	irw := &pipeResponseWriter{h: make(http.Header), w: pw}
 	innerDone := make(chan struct{})
+	var innerErr error
 	go func() {
 		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("[responses] inner goroutine panic: %v", r)
+			if recovered := recover(); recovered != nil {
+				innerErr = fmt.Errorf("inner chat handler panicked")
+				log.Printf("[responses] inner goroutine panic: %v", recovered)
 			}
 			_ = pw.Close()
 			close(innerDone)
 		}()
-		s.openaiChat(irw, r2)
+		if len(handlers) > 0 {
+			handlers[0](irw, r2)
+		} else {
+			s.openaiChat(irw, r2)
+		}
 	}()
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	flusher, _ := w.(http.Flusher)
+	var writeErr, streamErr error
+	var streamFailure map[string]any
 	emit := func(name string, v any) error {
-		return writeSSE(r, w, flusher, name, v)
+		if writeErr == nil {
+			writeErr = writeSSE(r, w, flusher, name, v)
+		}
+		return writeErr
 	}
 	id := "resp_" + uuid.NewString()
 	created := time.Now().Unix()
 	emit("response.created", map[string]any{"type": "response.created", "response": map[string]any{"id": id, "object": "response", "status": "in_progress", "model": model, "output": []any{}}})
 
 	var text strings.Builder
+	var routeMetadata map[string]any
 	messageID := "msg_" + uuid.NewString()
 	contentID := "txt_" + uuid.NewString()
 	textStarted := false
+	sawDone := false
 	type tcState struct {
 		ID, Name, Args, Type string
 		ItemID               string
@@ -157,12 +182,26 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+		if line == "data: [DONE]" {
+			sawDone = true
+			continue
+		}
+		if sawDone || !strings.HasPrefix(line, "data: ") {
 			continue
 		}
 		var chunk map[string]any
 		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) != nil {
 			continue
+		}
+		if chunk["error"] != nil {
+			streamFailure = safeResponseFailure(irw.status, chunk["error"])
+			streamErr = fmt.Errorf("inner chat stream reported an error")
+			continue
+		}
+		if m365, ok := chunk["m365"].(map[string]any); ok {
+			if route, ok := m365["model_route"].(map[string]any); ok {
+				routeMetadata = route
+			}
 		}
 		choices, _ := chunk["choices"].([]any)
 		if len(choices) == 0 {
@@ -202,15 +241,18 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 				name, _ := fn["name"].(string)
 				args, _ := fn["arguments"].(string)
 				if st == nil {
-					prefix := "fc_"
-					item := map[string]any{"type": "function_call", "call_id": callID, "name": name, "arguments": "", "status": "in_progress"}
-					if typ == "custom" {
-						prefix = "ctc_"
-						item = map[string]any{"type": "custom_tool_call", "call_id": callID, "name": name, "input": "", "status": "in_progress"}
+					item, err := o.responseTools.outputItem(callID, "", name, typ, "", "in_progress")
+					if err != nil {
+						streamErr = err
+						continue
 					}
-					st = &tcState{ItemID: prefix + uuid.NewString(), Type: typ, ID: callID, Name: name}
+					if item["type"] == "custom_tool_call" {
+						typ = "custom"
+					} else {
+						typ = "function"
+					}
+					st = &tcState{ItemID: item["id"].(string), Type: typ, ID: callID, Name: name}
 					calls[idx] = st
-					item["id"] = st.ItemID
 					emit("response.output_item.added", map[string]any{"type": "response.output_item.added", "output_index": idx, "item": item})
 				} else {
 					if callID != "" {
@@ -229,17 +271,32 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	}
-	<-innerDone
-	if scanner.Err() != nil || irw.status >= http.StatusBadRequest {
+	select {
+	case <-r.Context().Done():
+		return
+	case <-innerDone:
+	}
+	if r.Context().Err() != nil || writeErr != nil {
+		return
+	}
+	if scanner.Err() != nil || irw.status >= http.StatusBadRequest || innerErr != nil || streamErr != nil || !sawDone {
 		status := irw.status
-		if status == 0 {
+		if status < http.StatusBadRequest {
 			status = http.StatusBadGateway
+		}
+		failure := map[string]any{"code": "upstream_incomplete_stream", "message": "upstream stream ended before completion"}
+		if streamFailure != nil {
+			failure = streamFailure
+		} else if streamErr != nil {
+			failure = safeResponseFailure(status, map[string]any{"message": streamErr.Error()})
+		} else if irw.status >= http.StatusBadRequest {
+			failure = responseFailureFromBody(status, irw.body.Bytes())
 		}
 		emit("response.failed", map[string]any{
 			"type": "response.failed",
 			"response": map[string]any{
 				"id": id, "object": "response", "status": "failed", "model": model,
-				"error": map[string]any{"code": status, "message": "inner chat request failed"},
+				"error": failure,
 			},
 		})
 		return
@@ -258,6 +315,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	output := []any{}
+	assistant := oaiMsg{Role: "assistant", Content: text.String()}
 	if len(calls) > 0 {
 		keys := make([]int, 0, len(calls))
 		for k := range calls {
@@ -269,16 +327,20 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			if st == nil {
 				continue
 			}
+			item, err := o.responseTools.outputItem(st.ID, st.ItemID, st.Name, st.Type, st.Args, "completed")
+			if err != nil {
+				emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{"id": id, "status": "failed", "error": map[string]any{"code": "invalid_tool_call", "message": err.Error()}}})
+				return
+			}
+			assistant.ToolCalls = append(assistant.ToolCalls, map[string]any{"id": st.ID, "type": st.Type, "function": map[string]any{"name": st.Name, "arguments": st.Args}})
 			if st.Type == "custom" {
 				input := customToolInput(st.Args)
-				item := map[string]any{"type": "custom_tool_call", "id": st.ItemID, "call_id": st.ID, "name": st.Name, "input": input, "status": "completed"}
 				output = append(output, item)
 				emit("response.custom_tool_call_input.delta", map[string]any{"type": "response.custom_tool_call_input.delta", "output_index": i, "item_id": item["id"], "delta": input})
 				emit("response.custom_tool_call_input.done", map[string]any{"type": "response.custom_tool_call_input.done", "output_index": i, "item_id": item["id"], "input": input})
 				emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": i, "item": item})
 				continue
 			}
-			item := map[string]any{"type": "function_call", "id": st.ItemID, "call_id": st.ID, "name": st.Name, "arguments": st.Args, "status": "completed"}
 			output = append(output, item)
 			emit("response.function_call_arguments.done", map[string]any{"type": "response.function_call_arguments.done", "output_index": i, "item_id": st.ItemID, "arguments": st.Args})
 			emit("response.output_item.done", map[string]any{"type": "response.output_item.done", "output_index": i, "item": item})
@@ -300,11 +362,24 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 		usageOutput += call.Name + call.Args
 	}
 	estimate := estimateResponsesUsage(model, o.Messages, o.Tools, o.ToolChoice, usageOutput)
-	resp := map[string]any{"id": id, "object": "response", "created_at": created, "status": "completed", "model": model, "output": output, "usage": estimate.Values, "m365": localUsageMetadata(estimate.Source)}
-	emit("response.completed", map[string]any{"type": "response.completed", "response": resp})
+	if writeErr != nil || r.Context().Err() != nil {
+		return
+	}
+	if err := s.retainResponse(r, o, id, assistant); err != nil {
+		emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{"id": id, "status": "failed", "error": map[string]any{"code": "response_history_error", "message": err.Error()}}})
+		return
+	}
+	m365 := localUsageMetadata(estimate.Source)
+	if routeMetadata != nil {
+		m365["model_route"] = routeMetadata
+	}
+	resp := map[string]any{"id": id, "object": "response", "created_at": created, "status": "completed", "model": model, "output": output, "usage": estimate.Values, "m365": m365}
+	if err := emit("response.completed", map[string]any{"type": "response.completed", "response": resp}); err != nil {
+		s.discardUnsentResponse(r, id)
+	}
 }
 
-func (s *Server) runOpenAIAdapter(r *http.Request, o oaiReq) (map[string]any, []byte, int, error) {
+func (s *Server) runOpenAIAdapter(r *http.Request, o oaiReq, handlers ...http.HandlerFunc) (map[string]any, []byte, int, error) {
 	o.Stream = false
 	b, _ := json.Marshal(o)
 	r2 := r.Clone(r.Context())
@@ -312,13 +387,21 @@ func (s *Server) runOpenAIAdapter(r *http.Request, o oaiReq) (map[string]any, []
 	r2.Body = io.NopCloser(bytes.NewReader(b))
 	r2.ContentLength = int64(len(b))
 	rr := httptest.NewRecorder()
-	s.openaiChat(rr, r2)
+	if len(handlers) > 0 {
+		handlers[0](rr, r2)
+	} else {
+		s.openaiChat(rr, r2)
+	}
 	var out map[string]any
 	err := json.Unmarshal(rr.Body.Bytes(), &out)
 	return out, rr.Body.Bytes(), rr.Code, err
 }
 
 func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
+	s.responsesWithChatHandler(w, r, s.openaiChat)
+}
+
+func (s *Server) responsesWithChatHandler(w http.ResponseWriter, r *http.Request, chat http.HandlerFunc) {
 	startedAt := time.Now()
 	if r.Method != http.MethodPost {
 		writeResponsesError(w, 405, "invalid_request_error", "method not allowed")
@@ -329,99 +412,39 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 		writeResponsesError(w, 400, "invalid_request_error", "bad json")
 		return
 	}
+	if strictModelMode() && !knownConfiguredModel(body.Model, s.modelMappings()) {
+		if _, _, err := s.requestModelRoute(body.Model, ""); err != nil {
+			if errors.Is(err, errModelAccountUnavailable) {
+				writeResponsesError(w, http.StatusServiceUnavailable, "model_account_unavailable", err.Error())
+			} else {
+				writeResponsesError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			}
+			return
+		}
+	}
 	o, err := body.openAI()
 	if err != nil {
 		writeResponsesError(w, 400, "invalid_request_error", err.Error())
 		return
 	}
-	// Dual isolation: tenant\x00session so two keys never share history and
-	// within one tenant two explicit sessions (X-M365-Session-Id) cannot
-	// cross-read. Falls back to 8-char prefix display only for legacy callers
-	// without a full-key tenant, but the bucket key is always
-	// responseNamespace(tenant, sessionID).
-	tenant := tenantFromRequest(r)
-	if tenant == "" {
-		if prefix := extractAPIKey(r); prefix != "" {
-			h := sha256.Sum256([]byte(prefix))
-			tenant = hex.EncodeToString(h[:])
-		} else {
-			tenant = "anonymous"
-		}
-	}
-	sessionID := responseSessionID(r)
-	nsKey := responseNamespace(tenant, sessionID)
+	log.Printf("[responses-trace] id=%s stage=normalized stream=%t input_kind=%T messages=%d tools=%d callable_tools=%d previous=%t", requestIDFrom(r), body.Stream, body.Input, len(o.Messages), len(o.Tools), responseCallableToolCount(o.responseTools), body.PreviousResponseID != "")
+	o.responseParentID = body.PreviousResponseID
 	if body.PreviousResponseID != "" {
-		toolIDs := extractResponsesToolOutputIDs(body.Input)
-		s.responseMu.Lock()
-		bucket := s.responseMessages[nsKey]
-		prior, ok := bucket[body.PreviousResponseID]
-		if !ok || len(prior.Messages) == 0 {
-			s.responseMu.Unlock()
-			writeResponsesError(w, 400, "invalid_request_error", "unknown previous_response_id")
-			return
-		}
-		if prior.Tenant != "" && prior.Tenant != tenant {
-			s.responseMu.Unlock()
-			writeResponsesError(w, 400, "invalid_request_error", "previous_response_id tenant mismatch")
-			return
-		}
-		if prior.SessionID != sessionID {
-			s.responseMu.Unlock()
-			writeResponsesError(w, 400, "invalid_request_error", "previous_response_id session mismatch")
-			return
-		}
-		if prior.Consumed {
-			dupVersion := prior.Version
-			s.responseMu.Unlock()
-			log.Printf("[responses-audit] tenantHash=%s session=%s previous=%s action=rejected_consumed version=%d tool_ids=%v", tenantHashPrefix(tenant), sessionHashPrefix(sessionID), body.PreviousResponseID, dupVersion, toolIDs)
-			if s.debug != nil {
-				s.debug.add(debugRecord{ID: "resp_" + uuid.NewString(), At: time.Now(), Path: "/v1/responses", Method: "POST", Status: 409, Level: "warn", Gateway: map[string]any{"previous_response_id": body.PreviousResponseID, "tenantHash": tenantHashPrefix(tenant), "session": sessionHashPrefix(sessionID), "tool_ids": toolIDs, "version": dupVersion, "action": "rejected_consumed"}})
+		if status, err := s.resumeResponse(r, &o, body.Input, body.PreviousResponseID); err != nil {
+			kind := "invalid_request_error"
+			if status == http.StatusConflict {
+				kind = "conflict"
 			}
-			writeResponsesError(w, 409, "conflict", "previous_response_id already consumed")
+			writeResponsesError(w, status, kind, err.Error())
 			return
 		}
-		if len(toolIDs) > 0 {
-			if len(prior.ToolCalls) == 0 {
-				s.responseMu.Unlock()
-				writeResponsesError(w, 400, "invalid_request_error", "previous_response_id has no pending tool calls")
-				return
-			}
-			seen := make(map[string]bool, len(toolIDs))
-			for _, id := range toolIDs {
-				if seen[id] {
-					s.responseMu.Unlock()
-					writeResponsesError(w, 400, "invalid_request_error", "duplicate call_id: "+id)
-					return
-				}
-				seen[id] = true
-				if _, ok := prior.ToolCalls[id]; !ok {
-					s.responseMu.Unlock()
-					writeResponsesError(w, 400, "invalid_request_error", "call_id not in parent pending set: "+id)
-					return
-				}
-			}
-		} else if len(prior.ToolCalls) > 0 {
-			s.responseMu.Unlock()
-			writeResponsesError(w, 400, "invalid_request_error", "previous_response_id expects tool outputs for pending calls")
-			return
-		}
-		prior.Version++
-		prior.Consumed = true
-		messages := append([]oaiMsg(nil), prior.Messages...)
-		newVersion := prior.Version
-		parentToolCount := len(prior.ToolCalls)
-		s.responseMu.Unlock()
-		log.Printf("[responses-audit] tenantHash=%s session=%s previous=%s action=consumed version=%d tool_ids=%v parentToolCalls=%d", tenantHashPrefix(tenant), sessionHashPrefix(sessionID), body.PreviousResponseID, newVersion, toolIDs, parentToolCount)
-		if s.debug != nil {
-			s.debug.add(debugRecord{ID: "resp_" + uuid.NewString(), At: time.Now(), Path: "/v1/responses", Method: "POST", Status: 200, Level: "info", Gateway: map[string]any{"previous_response_id": body.PreviousResponseID, "tenantHash": tenantHashPrefix(tenant), "session": sessionHashPrefix(sessionID), "tool_ids": toolIDs, "version": newVersion, "parentToolCalls": parentToolCount, "action": "consumed"}})
-		}
-		o.Messages = append(messages, o.Messages...)
 	}
+	r = withResponsePrivateTools(r, o.responseTools)
 	if body.Stream {
-		s.streamResponsesAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"))
+		s.streamResponsesAdapter(w, r, o, firstNonEmpty(body.Model, "m365-copilot"), chat)
 		return
 	}
-	out, raw, status, err := s.runOpenAIAdapter(r, o)
+	out, raw, status, err := s.runOpenAIAdapter(r, o, chat)
 	if status >= 400 {
 		writeResponsesError(w, status, "upstream_error", errorMessage(raw, "upstream protocol error"))
 		return
@@ -445,66 +468,35 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request) {
 	estimate := estimateResponsesUsage(firstNonEmpty(body.Model, "m365-copilot"), o.Messages, o.Tools, o.ToolChoice, outputForUsage)
 	out["usage"] = estimate.Values
 	out["m365_usage_source"] = estimate.Source
+	route, _ := modelRouteFromOpenAIResult(out)
 	s.usage.record(UsageRecord{
-		Time:         time.Now(),
-		APIKeyPrefix: extractAPIKey(r),
-		Model:        firstNonEmpty(body.Model, "m365-copilot"),
-		Endpoint:     "/v1/responses",
-		InputTokens:  int64(estimate.Values["input_tokens"].(int)),
-		OutputTokens: int64(estimate.Values["output_tokens"].(int)),
-		DurationMs:   time.Since(startedAt).Milliseconds(),
-		Status:       200,
+		Time:              time.Now(),
+		APIKeyPrefix:      extractAPIKey(r),
+		Model:             firstNonEmpty(body.Model, "m365-copilot"),
+		ModelVerification: route.Verification,
+		UpstreamTone:      route.UpstreamTone,
+		UpstreamModel:     route.UpstreamModel,
+		Endpoint:          "/v1/responses",
+		InputTokens:       int64(estimate.Values["input_tokens"].(int)),
+		OutputTokens:      int64(estimate.Values["output_tokens"].(int)),
+		DurationMs:        time.Since(startedAt).Milliseconds(),
+		Status:            200,
 	})
-	// Retain the normalized history so a subsequent previous_response_id can
-	// validate its function_call_output against the original tool call.
-	if _, ok := out["id"].(string); ok {
-		publicID := "resp_" + uuid.NewString()
-		out["m365_response_id"] = publicID
-		stored := append([]oaiMsg(nil), o.Messages...)
-		var storedToolCalls []map[string]any
-		if msg, _ := openAIChoice(out); msg != nil {
-			if calls, ok := msg["tool_calls"].([]any); ok && len(calls) > 0 {
-				converted := make([]map[string]any, 0, len(calls))
-				for _, call := range calls {
-					if m, ok := call.(map[string]any); ok {
-						converted = append(converted, m)
-					}
-				}
-				stored = append(stored, oaiMsg{Role: "assistant", ToolCalls: converted})
-				storedToolCalls = converted
-			} else {
-				if text, _ := msg["content"].(string); text != "" {
-					stored = append(stored, oaiMsg{Role: "assistant", Content: text})
-				}
+	publicID := "resp_" + uuid.NewString()
+	out["m365_response_id"] = publicID
+	assistant := oaiMsg{Role: "assistant", Content: msg["content"]}
+	if calls, ok := msg["tool_calls"].([]any); ok {
+		for _, raw := range calls {
+			if call, ok := raw.(map[string]any); ok {
+				assistant.ToolCalls = append(assistant.ToolCalls, call)
 			}
 		}
-		toolCallsMap := buildRespToolCallsMap(storedToolCalls)
-		s.responseMu.Lock()
-		bucket := s.responseMessages[nsKey]
-		if bucket == nil {
-			bucket = map[string]*RespNode{}
-			s.responseMessages[nsKey] = bucket
-		}
-		for k, h := range bucket {
-			if time.Since(h.At) > time.Hour {
-				delete(bucket, k)
-			}
-		}
-		if len(bucket) >= maxResponsesPerTenant {
-			var oldestKey string
-			var oldestAt time.Time
-			for k, h := range bucket {
-				if oldestKey == "" || h.At.Before(oldestAt) {
-					oldestKey, oldestAt = k, h.At
-				}
-			}
-			delete(bucket, oldestKey)
-		}
-		bucket[publicID] = &RespNode{At: time.Now(), Messages: stored, ToolCalls: toolCallsMap, Version: 1, Consumed: false, ParentID: body.PreviousResponseID, Tenant: tenant, SessionID: sessionID}
-		s.responseMu.Unlock()
-		log.Printf("[responses-audit] tenantHash=%s session=%s new=%s parent=%s toolCalls=%d version=1", tenantHashPrefix(tenant), sessionHashPrefix(sessionID), publicID, body.PreviousResponseID, len(toolCallsMap))
 	}
-	writeResponsesResult(w, firstNonEmpty(body.Model, "m365-copilot"), body.Stream, out)
+	if err := s.retainResponse(r, o, publicID, assistant); err != nil {
+		writeResponsesError(w, http.StatusBadGateway, "response_history_error", err.Error())
+		return
+	}
+	writeResponsesResult(w, firstNonEmpty(body.Model, "m365-copilot"), body.Stream, out, o.responseTools)
 }
 
 func responsesOutputHasContent(src map[string]any) bool {
@@ -545,15 +537,19 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	estimate := estimateResponsesUsage(firstNonEmpty(body.Model, "m365-copilot"), o.Messages, o.Tools, o.ToolChoice, "")
+	route, _ := modelRouteFromOpenAIResult(out)
 	s.usage.record(UsageRecord{
-		Time:         time.Now(),
-		APIKeyPrefix: extractAPIKey(r),
-		Model:        firstNonEmpty(body.Model, "m365-copilot"),
-		Endpoint:     "/v1/messages",
-		InputTokens:  int64(estimate.Values["input_tokens"].(int)),
-		OutputTokens: int64(estimate.Values["output_tokens"].(int)),
-		DurationMs:   time.Since(startedAt).Milliseconds(),
-		Status:       200,
+		Time:              time.Now(),
+		APIKeyPrefix:      extractAPIKey(r),
+		Model:             firstNonEmpty(body.Model, "m365-copilot"),
+		ModelVerification: route.Verification,
+		UpstreamTone:      route.UpstreamTone,
+		UpstreamModel:     route.UpstreamModel,
+		Endpoint:          "/v1/messages",
+		InputTokens:       int64(estimate.Values["input_tokens"].(int)),
+		OutputTokens:      int64(estimate.Values["output_tokens"].(int)),
+		DurationMs:        time.Since(startedAt).Milliseconds(),
+		Status:            200,
 	})
 	writeAnthropicResult(w, firstNonEmpty(body.Model, "m365-copilot"), body.Stream, out)
 }

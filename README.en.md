@@ -209,7 +209,8 @@ Cloud conversations are treated as "cache entries": a session hit automatically 
 
 | Variable | Default | Description |
 |------|--------|------|
-| `M365_TOOL_PLANNING_MODE` | `router` | Tool planning mode: `router` (gateway-routed planning) / `native` (cloud-native planning) |
+| `M365_STRICT_MODEL` | disabled | Set to `1` to reject unknown/unmapped model IDs and disable `Magic` retries on empty completions. If Microsoft provides no served-model identity, return the answer as `unverified`; reject an authoritative model mismatch. |
+| `M365_TOOL_PLANNING_MODE` | `native` | Tool planning mode: `router` (use for Pi/Magpie client-local tools) / `native` (cloud-native planning; requires upstream client-plugin support) |
 | `M365_MAX_TOOL_CALLS_PER_TURN` | `1` | Max parallel tool calls per turn (operations with side effects are automatically downgraded to serial) |
 | `M365_MAX_TOOL_ROUNDS` | `16` | Max tool rounds per request |
 | `M365_CONTEXT_WINDOW` | `128000` | Context window |

@@ -194,21 +194,25 @@ func (s *Server) clientForProxy(proxyURL string) *chathub.Client {
 }
 
 type ToolCallRecord struct {
-	CallID    string `json:"call_id"`
-	Name      string `json:"name,omitempty"`
-	Arguments string `json:"arguments,omitempty"`
-	Type      string `json:"type,omitempty"`
+	CallID       string `json:"call_id"`
+	Name         string `json:"name,omitempty"`
+	Arguments    string `json:"arguments,omitempty"`
+	Type         string `json:"type,omitempty"`
+	Namespace    string `json:"namespace,omitempty"`
+	InternalName string `json:"internal_name,omitempty"`
 }
 
 type RespNode struct {
-	At        time.Time                  `json:"at"`
-	Messages  []oaiMsg                   `json:"messages"`
-	ToolCalls map[string]*ToolCallRecord `json:"tool_calls,omitempty"`
-	Version   int64                      `json:"version"`
-	Consumed  bool                       `json:"consumed"`
-	ParentID  string                     `json:"parent_id,omitempty"`
-	Tenant    string                     `json:"tenant,omitempty"`
-	SessionID string                     `json:"session_id,omitempty"`
+	At            time.Time                       `json:"at"`
+	Messages      []oaiMsg                        `json:"messages"`
+	ToolCalls     map[string]*ToolCallRecord      `json:"tool_calls,omitempty"`
+	Version       int64                           `json:"version"`
+	Consumed      bool                            `json:"consumed"`
+	ParentID      string                          `json:"parent_id,omitempty"`
+	Tenant        string                          `json:"tenant,omitempty"`
+	SessionID     string                          `json:"session_id,omitempty"`
+	ToolBindings  map[string]responseToolIdentity `json:"tool_bindings,omitempty"`
+	RetainedBytes int                             `json:"-"`
 }
 
 // respHistory is kept as an alias so older code or tests referencing the old
@@ -1277,7 +1281,11 @@ func (s *Server) resolveAccount(accountID string) (auth.AccountToken, error) {
 // resolveAccountCtx is resolveAccount with request cancellation and a bounded
 // wait for imminent recovery.
 func (s *Server) resolveAccountCtx(ctx context.Context, accountID string) (auth.AccountToken, error) {
-	return s.resolveAccountUntil(ctx, accountID, time.Now().Add(resolveWaitWindow))
+	return s.resolveModelAccount(ctx, accountID, nil)
+}
+
+func (s *Server) resolveModelAccount(ctx context.Context, accountID string, scope modelAccountScope) (auth.AccountToken, error) {
+	return s.resolveAccountUntil(ctx, accountID, time.Now().Add(resolveWaitWindow), scope)
 }
 
 // jitterDuration returns a random duration in [0, max). It uses crypto/rand
@@ -1298,7 +1306,7 @@ func jitterDuration(max time.Duration) time.Duration {
 // tryResolve makes one pass over the enabled accounts in failover order and
 // returns the first one that validates. It is a single pass on purpose: the
 // caller decides whether to wait and try again.
-func (s *Server) tryResolve(ctx context.Context) (auth.AccountToken, bool) {
+func (s *Server) tryResolve(scope modelAccountScope) (auth.AccountToken, bool) {
 	accounts := s.tokens.List()
 	if len(accounts) == 0 {
 		return auth.AccountToken{}, false
@@ -1327,7 +1335,7 @@ func (s *Server) tryResolve(ctx context.Context) (auth.AccountToken, bool) {
 			continue
 		}
 		tried[candidate] = true
-		if !s.tokens.ScheduleEnabled(candidate) || !s.accountAvailable(candidate) {
+		if !scope.allows(candidate) || !s.accountAvailable(candidate) {
 			continue
 		}
 		tok, err := s.tokens.EnsureValid(candidate)
@@ -1346,7 +1354,7 @@ func (s *Server) tryResolve(ctx context.Context) (auth.AccountToken, bool) {
 // momentarily cooling down it waits for the earliest recovery and retries
 // (bounded by deadline) instead of failing the request, so a client never has
 // to implement its own retry/backoff for a blip the gateway can absorb.
-func (s *Server) resolveAccountUntil(ctx context.Context, accountID string, deadline time.Time) (auth.AccountToken, error) {
+func (s *Server) resolveAccountUntil(ctx context.Context, accountID string, deadline time.Time, scope modelAccountScope) (auth.AccountToken, error) {
 	if accountID == "" {
 		// Failover mode: try the last healthy account first, then round-robin.
 		// Every candidate is validated with EnsureValid before use, so an account
@@ -1358,14 +1366,17 @@ func (s *Server) resolveAccountUntil(ctx context.Context, accountID string, dead
 		}
 		enabled := 0
 		for _, a := range accounts {
-			if s.tokens.ScheduleEnabled(a.ID) {
+			if scope.allows(a.ID) && !a.ScheduleDisabled {
 				enabled++
 			}
 		}
 		if enabled == 0 {
+			if scope != nil {
+				return auth.AccountToken{}, errModelAccountUnavailable
+			}
 			return auth.AccountToken{}, fmt.Errorf("no accounts enabled for scheduling")
 		}
-		if tok, ok := s.tryResolve(ctx); ok {
+		if tok, ok := s.tryResolve(scope); ok {
 			return tok, nil
 		}
 		// No account could be validated. Under burst load every account can be
@@ -1395,7 +1406,7 @@ func (s *Server) resolveAccountUntil(ctx context.Context, accountID string, dead
 					timer.Stop()
 					return auth.AccountToken{}, ctx.Err()
 				case <-timer.C:
-					if tok, ok := s.tryResolve(ctx); ok {
+					if tok, ok := s.tryResolve(scope); ok {
 						return tok, nil
 					}
 					until = s.accountPool.EarliestRecovery()
@@ -1420,6 +1431,13 @@ func (s *Server) resolveAccountUntil(ctx context.Context, accountID string, dead
 			return auth.AccountToken{}, &UpstreamHTTPError{Status: 503, ErrorCode: "transport_error", RetryAfter: retry, Body: "all accounts cooling down after transport errors (last: " + string(cat) + ")"}
 		}
 		return auth.AccountToken{}, &UpstreamHTTPError{Status: 429, RetryAfter: retry, Body: "all accounts are cooling down; try again later"}
+	}
+	if scope != nil {
+		acc, ok := s.tokens.Get(accountID)
+		if !ok || acc.ScheduleDisabled || !scope.allows(acc.ID) {
+			return auth.AccountToken{}, errModelAccountUnavailable
+		}
+		accountID = acc.ID
 	}
 	result, err := s.tokens.EnsureValid(accountID)
 	if err == nil {
@@ -1453,7 +1471,7 @@ func (s *Server) markResolveFailure(accountID string, err error) {
 // nextHealthyAccount returns the next round-robin account that is still
 // healthy, skipping the given id first, and validates its token. Used by the
 // failover path after a rate-limited or auth-failed attempt.
-func (s *Server) nextHealthyAccount(avoidID string) (auth.AccountToken, error) {
+func (s *Server) nextHealthyAccount(avoidID string, scope modelAccountScope) (auth.AccountToken, error) {
 	accounts := s.tokens.List()
 	tried := make(map[string]bool, len(accounts))
 	// Next() rotates, so len(accounts) iterations visit every account; the
@@ -1470,7 +1488,7 @@ func (s *Server) nextHealthyAccount(avoidID string) (auth.AccountToken, error) {
 		if avoidID != "" && acc.ID == avoidID {
 			continue
 		}
-		if !s.accountAvailable(acc.ID) {
+		if !scope.allows(acc.ID) || !s.accountAvailable(acc.ID) {
 			continue
 		}
 		tok, err := s.tokens.EnsureValid(acc.ID)
@@ -1525,12 +1543,9 @@ func (s *Server) writeFailoverExhausted(w http.ResponseWriter, attempted []strin
 	})
 }
 
-func (s *Server) nextHealthyExcluding(tried map[string]bool) (auth.AccountToken, bool) {
+func (s *Server) nextHealthyExcluding(tried map[string]bool, scope modelAccountScope) (auth.AccountToken, bool) {
 	for _, acc := range s.tokens.List() {
-		if tried[acc.ID] {
-			continue
-		}
-		if !s.accountAvailable(acc.ID) {
+		if tried[acc.ID] || !scope.allows(acc.ID) || !s.accountAvailable(acc.ID) {
 			continue
 		}
 		if tok, err := s.tokens.EnsureValid(acc.ID); err == nil {
@@ -1587,6 +1602,10 @@ type responseFormat struct {
 	JSONSchema map[string]any `json:"json_schema,omitempty"`
 }
 
+func shouldRetryMagicTone(tone string, err error) bool {
+	return !strictModelMode() && tone != "magic" && IsEmptyCompletion(err)
+}
+
 func modelTone(model string) string {
 	switch strings.ToLower(strings.TrimSpace(model)) {
 	case "gpt-5.2":
@@ -1605,6 +1624,8 @@ func modelTone(model string) string {
 		return "Gpt_5_5_Reasoning"
 	case "gpt-5.6-reasoning":
 		return "Gpt_5_6_Reasoning"
+	case "gpt-6.1-sol", "gpt_61_sol_reasoning":
+		return gpt61SolTone
 	case "claude", "claude-sonnet":
 		return "Claude_Sonnet"
 	case "claude-sonnet-reasoning":
@@ -1717,7 +1738,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 			succeeded := false
 			var lastErr error = originalErr
 			for {
-				next, ok := s.nextHealthyExcluding(tried)
+				next, ok := s.nextHealthyExcluding(tried, nil)
 				if !ok {
 					s.writeFailoverExhausted(w, attempted)
 					return
@@ -1779,7 +1800,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if IsAuthFailure(err) && body.AccountID == "" && body.ConversationID == "" {
-			next, nerr := s.nextHealthyAccount(acc.ID)
+			next, nerr := s.nextHealthyAccount(acc.ID, nil)
 			if nerr == nil {
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				defer cancel2()
@@ -1893,9 +1914,15 @@ func (s *Server) adminModelSync(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	syncUpstreamTones()
-	tones := liveUpstreamTones()
-	jsonOut(w, map[string]any{"synced": true, "upstream_tones": tones, "count": len(tones)})
+	summary, err := s.syncModelSelectors(r.Context())
+	tones := s.settings.upstreamTones()
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		jsonOut(w, map[string]any{"synced": false, "error": map[string]string{"type": "upstream_sync_error", "message": err.Error()}, "upstream_tones": tones, "count": len(tones), "result": summary})
+		return
+	}
+	jsonOut(w, map[string]any{"synced": true, "upstream_tones": tones, "count": len(tones), "discovered_count": summary.PublishedModels, "published_models": summary.PublishedModels, "failed_accounts": summary.FailedAccounts, "skipped_conflicts": summary.Conflicts})
 }
 
 func (s *Server) adminModels(w http.ResponseWriter, r *http.Request) {
@@ -1903,7 +1930,7 @@ func (s *Server) adminModels(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	jsonOut(w, map[string]any{"object": "list", "data": modelCatalog()})
+	jsonOut(w, map[string]any{"object": "list", "data": s.modelCatalog()})
 }
 
 // adminModelTest 由控制台模型测试调用，通过管理员会话鉴权，不依赖明文 API Key
@@ -1914,14 +1941,24 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var b struct {
-		Model  string `json:"model"`
-		Prompt string `json:"prompt"`
+		Model     string `json:"model"`
+		Prompt    string `json:"prompt"`
+		AccountID string `json:"accountId"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&b) != nil || strings.TrimSpace(b.Model) == "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "bad json: model required")
 		return
 	}
-	acc, err := s.resolveAccountCtx(r.Context(), "")
+	tone, scope, toneErr := s.requestModelRoute(b.Model, "")
+	if toneErr != nil {
+		writeModelRouteError(w, toneErr)
+		return
+	}
+	acc, err := s.resolveModelAccount(r.Context(), b.AccountID, scope)
+	if errors.Is(err, errModelAccountUnavailable) {
+		writeModelRouteError(w, err)
+		return
+	}
 	if err != nil {
 		writeUpstreamError(w, err)
 		return
@@ -1935,7 +1972,6 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "account_error", "account missing oid/tid")
 		return
 	}
-	tone, _ := reasoningTone(b.Model, "")
 	prompt := strings.TrimSpace(b.Prompt)
 	if prompt == "" {
 		prompt = `Say "OK" in one word.`
@@ -1959,7 +1995,7 @@ func (s *Server) adminModelTest(w http.ResponseWriter, r *http.Request) {
 	// The probe has no conversation binding, so M365 created a throwaway
 	// conversation; delete it so model tests do not clutter the account.
 	s.dropTransientConversation(res.ConversationID)
-	jsonOut(w, map[string]any{"ok": true, "model": b.Model, "reply": sanitizePublicAssistantTextForModel(res.Text, b.Model), "latency_ms": ms})
+	jsonOut(w, map[string]any{"ok": true, "connected": true, "model": b.Model, "model_route": modelRoute(b.Model, tone, res.ConfirmedModelID).metadata(), "reply": sanitizePublicAssistantTextForModel(res.Text, b.Model), "latency_ms": ms})
 }
 
 func (s *Server) openaiModels(w http.ResponseWriter, r *http.Request) {
@@ -1967,7 +2003,7 @@ func (s *Server) openaiModels(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	data := modelCatalog()
+	data := s.modelCatalog()
 	created := time.Now().Unix()
 	for _, model := range data {
 		model["created"] = created
@@ -1987,11 +2023,14 @@ type oaiMsg struct {
 }
 
 type oaiReq struct {
-	Model          string          `json:"model"`
-	ResponseFormat *responseFormat `json:"response_format,omitempty"`
-	Messages       []oaiMsg        `json:"messages"`
-	Stream         bool            `json:"stream"`
-	StreamOptions  *struct {
+	responseTools        *responseToolRegistry
+	responsePrivateTools map[string]bool
+	responseParentID     string
+	Model                string          `json:"model"`
+	ResponseFormat       *responseFormat `json:"response_format,omitempty"`
+	Messages             []oaiMsg        `json:"messages"`
+	Stream               bool            `json:"stream"`
+	StreamOptions        *struct {
 		IncludeUsage bool `json:"include_usage"`
 	} `json:"stream_options,omitempty"`
 	MaxTokens           *int                 `json:"max_tokens,omitempty"`
@@ -2121,6 +2160,9 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 	if len(ledger.Completed) > 0 {
 		answerPrompt += "\nFINAL ANSWER RULE: Report only actions supported by completed tool results. If the goal is not fully verified, state exactly what remains unconfirmed."
 	}
+	if planningMode == "router" {
+		answerPrompt += "\nFINAL USER-FACING ANSWER: Answer the user's current request naturally in the language they requested. Never emit the gateway's internal NO_TOOL_NEEDED or CALL_TOOL control text as prose; if a declared tool is needed, use a structured tool call."
+	}
 	req := chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments, LicenseType: cfg.LicenseType, Scenario: cfg.Scenario, FeatureFlags: flags, Locale: locale.Locale, Market: locale.Market, TimeZone: locale.TimeZone, TimeZoneOffset: locale.TimeZoneOffset, DeviceOS: locale.DeviceOS, DisableMemory: disableMemory}
 	if planningMode == "native" {
 		req.Tools = body.Tools
@@ -2139,7 +2181,7 @@ func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedg
 				Name, Description string
 				Parameters        json.RawMessage `json:"parameters"`
 			}
-			if json.Unmarshal(t.Function, &f) != nil || f.Name == "" {
+			if json.Unmarshal(t.Function, &f) != nil || f.Name == "" || body.responsePrivateTools[f.Name] {
 				continue
 			}
 			var schema map[string]any
@@ -2181,6 +2223,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "bad json")
 		return
 	}
+	body.responsePrivateTools, _ = r.Context().Value(responsePrivateToolsKey{}).(map[string]bool)
 	// Captured before any sticky mechanism (session key, user session, session
 	// resolver, context affinity) fills body.AccountID, so a later routing
 	// failure can tell an explicit client choice from an automatic binding.
@@ -2190,27 +2233,110 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	if body.Reasoning != nil && strings.TrimSpace(body.Reasoning.Effort) != "" {
 		effort = body.Reasoning.Effort
 	}
-	if isImageModel(body.Model) {
+	if s.isImageModel(body.Model) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "image model must use /v1/images/generations, not chat completions")
 		return
 	}
-	if !isKnownPublicModel(body.Model) {
-		if strictModelMode() {
-			writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "unknown model: "+body.Model)
-			return
-		}
-		log.Printf("[model] unknown model %q; routing to default tone", body.Model)
-	}
-	tone, toneErr := reasoningTone(body.Model, effort)
+	tone, scope, toneErr := s.requestModelRoute(body.Model, effort)
 	if toneErr != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", toneErr.Error())
+		writeModelRouteError(w, toneErr)
 		return
+	}
+	routeForResult := func(result chathub.Result) modelRouteInfo {
+		return modelRoute(firstNonEmpty(body.Model, defaultPublicModelName), tone, result.ConfirmedModelID)
 	}
 	normalizeLegacyTools(&body)
 	body.ConversationID = firstNonEmpty(body.ConversationID, body.ConversationIDC)
 	body.SessionID = firstNonEmpty(body.SessionID, body.SessionIDC)
 	log.Printf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), len(raw))
+	tempSessionRequested := body.Metadata != nil && body.Metadata.CopilotTempSession
+	explicitTenant, explicitChatID := tenantFromRequest(r), strings.TrimSpace(r.Header.Get(sessionHeaderName))
+	resolvedConversationID := ""
+	resolvedHistoryLen := 0
+	if !tempSessionRequested && s.sessionResolver != nil {
+		applyBinding := func(binding sessionBinding) bool {
+			if (body.ConversationID != "" && body.ConversationID != binding.ConversationID) || (body.SessionID != "" && body.SessionID != binding.SessionID) {
+				return false
+			}
+			body.AccountID = firstNonEmpty(body.AccountID, binding.AccountID)
+			body.ConversationID = firstNonEmpty(body.ConversationID, binding.ConversationID)
+			body.SessionID = firstNonEmpty(body.SessionID, binding.SessionID)
+			return true
+		}
+		if binding, ok := s.sessionResolver.GetSessionKeyForTenant(explicitTenant, body.SessionKey); ok {
+			applyBinding(binding)
+		} else if body.SessionKey != "" && s.sessions != nil {
+			// Legacy session-key records are unscoped; use one only as a pointer to
+			// an exact binding this tenant independently owns.
+			if legacy, exists := s.sessions.get(body.SessionKey); exists {
+				if binding, owned := s.sessionResolver.GetSession(explicitTenant, legacy.SessionID); owned && binding.ConversationID == legacy.ConversationID {
+					applyBinding(binding)
+				}
+			}
+		}
+		if binding, ok := s.sessionResolver.GetSession(explicitTenant, body.SessionID); ok {
+			applyBinding(binding)
+		}
+		if body.User != "" && body.ConversationID == "" && s.userSessions != nil {
+			if userSession, ok := s.userSessions.Get(explicitTenant, body.User); ok {
+				if binding, owned := s.sessionResolver.GetSession(explicitTenant, userSession.SessionID); owned && binding.ConversationID == userSession.ConversationID {
+					applyBinding(binding)
+					log.Printf("[user-session] hit user=%s conversation=%s session=%s", body.User, binding.ConversationID, binding.SessionID)
+				}
+			}
+		}
+		if body.ConversationID == "" && len(body.Messages) > 0 {
+			resolved := s.sessionResolver.Resolve(r, &body)
+			if !resolved.IsNew {
+				resolvedConversationID = resolved.ConversationID
+				resolvedHistoryLen = resolved.HistoryLen
+				body.ConversationID = resolved.ConversationID
+				body.SessionID = resolved.SessionID
+				body.AccountID = firstNonEmpty(body.AccountID, resolved.AccountID)
+				log.Printf("[session-resolver] matched=%s conversation=%s history=%d total=%d", resolved.MatchedBy, resolved.ConversationID, resolved.HistoryLen, len(body.Messages))
+			}
+		}
+	}
+	var bindings []sessionBinding
+	bindingIDs := make(map[string]bool)
+	addBinding := func(binding sessionBinding, ok bool) {
+		if ok && binding.SessionID != "" && !bindingIDs[binding.SessionID] {
+			bindingIDs[binding.SessionID] = true
+			bindings = append(bindings, binding)
+		}
+	}
+	if !tempSessionRequested && s.sessionResolver != nil {
+		if binding, ok := s.sessionResolver.GetSession(explicitTenant, explicitChatID); ok {
+			addBinding(binding, true)
+		}
+		addBinding(s.sessionResolver.GetConversationForTenant(explicitTenant, body.ConversationID))
+		addBinding(s.sessionResolver.GetSession(explicitTenant, body.SessionID))
+		addBinding(s.sessionResolver.GetSessionKeyForTenant(explicitTenant, body.SessionKey))
+	}
+	if scope != nil && !tempSessionRequested && (body.ConversationID != "" || body.SessionID != "") {
+		var owner string
+		for _, binding := range bindings {
+			if (body.ConversationID == "" || binding.ConversationID == body.ConversationID) && (body.SessionID == "" || binding.SessionID == body.SessionID) {
+				owner = binding.AccountID
+				body.ConversationID, body.SessionID = binding.ConversationID, binding.SessionID
+				break
+			}
+		}
+		if owner == "" || explicitAccount && body.AccountID != owner {
+			writeOpenAIError(w, http.StatusConflict, "conversation_account_mismatch", "this model requires a conversation bound to its original Gateway account")
+			return
+		}
+		body.AccountID = owner
+	}
 	if err := validateToolConversation(body.Messages); err != nil {
+		if isToolHistoryMissingResult(err) {
+			for _, binding := range bindings {
+				if pendingEchoMissingResult(binding, body.Messages) {
+					writeToolOutcomeUnconfirmed(w)
+					return
+				}
+			}
+		}
 		writeOpenAIError(w, http.StatusBadRequest, "tool_protocol_error", err.Error())
 		return
 	}
@@ -2223,6 +2349,24 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusConflict)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"type": "tool_round_limit", "message": err.Error(), "completed_calls": len(activeLedger.Completed)}})
 		return
+	}
+	if !tempSessionRequested && s.sessionResolver != nil {
+		release, ok := s.sessionResolver.BeginRequestChat(explicitTenant, explicitChatID, body.ConversationID, body.SessionID, body.SessionKey, body.User, bindings...)
+		if !ok {
+			writeOpenAIError(w, http.StatusConflict, "chat_request_in_progress", "another request for this chat is still in progress")
+			return
+		}
+		defer release()
+		for _, binding := range bindings {
+			if err := s.sessionResolver.ReconcileResolvedPendingToolCalls(explicitTenant, binding.SessionID, body.Messages); err != nil {
+				if errors.Is(err, errPendingToolOutcomeUnconfirmed) {
+					writeToolOutcomeUnconfirmed(w)
+				} else {
+					writeOpenAIError(w, http.StatusInternalServerError, "storage_error", "pending tool result could not be durably reconciled")
+				}
+				return
+			}
+		}
 	}
 	// Context budget sliding window: B = ContextWindow - MaxOutput - 512, atom-aware.
 	cfgBudget := s.settings.get()
@@ -2267,26 +2411,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "messages required")
 		return
 	}
-	if answer, ok := publicIdentityAnswer(body.Messages, body.Model); ok && responseFormat == nil {
-		s.writePublicIdentityChatResponse(w, r, &body, prompt, answer, startedAt)
+	if answer, ok := publicIdentityAnswer(body.Messages, body.Model); ok && responseFormat == nil && scope == nil {
+		s.writePublicIdentityChatResponse(w, r, &body, prompt, answer, tone, startedAt)
 		return
 	}
 
-	if body.SessionKey != "" {
-		if v, ok := s.sessions.get(body.SessionKey); ok {
-			body.AccountID = firstNonEmpty(body.AccountID, v.AccountID)
-			body.ConversationID = firstNonEmpty(body.ConversationID, v.ConversationID)
-			body.SessionID = firstNonEmpty(body.SessionID, v.SessionID)
-		}
-	}
-	if body.User != "" && body.ConversationID == "" {
-		if us, ok := s.userSessions.Get(tenantFromRequest(r), body.User); ok {
-			body.AccountID = firstNonEmpty(body.AccountID, us.AccountID)
-			body.ConversationID = us.ConversationID
-			body.SessionID = us.SessionID
-			log.Printf("[user-session] hit user=%s conversation=%s session=%s", body.User, us.ConversationID, us.SessionID)
-		}
-	}
 	tempSession := body.Metadata != nil && body.Metadata.CopilotTempSession
 	if tempSession {
 		body.ConversationID = ""
@@ -2295,26 +2424,15 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	}
 	answerPrompt := prompt
 	fullAttachments := body.Attachments
-	resolvedConversationID := ""
-	if body.ConversationID == "" && len(body.Messages) > 0 && (body.Metadata == nil || !body.Metadata.CopilotTempSession) {
-		resolved := s.sessionResolver.Resolve(r, &body)
-		if !resolved.IsNew {
-			resolvedConversationID = resolved.ConversationID
-			body.ConversationID = resolved.ConversationID
-			body.SessionID = resolved.SessionID
-			body.AccountID = firstNonEmpty(body.AccountID, resolved.AccountID)
-			log.Printf("[session-resolver] matched=%s conversation=%s history=%d total=%d", resolved.MatchedBy, resolved.ConversationID, resolved.HistoryLen, len(body.Messages))
-			if resolved.HistoryLen > 0 && resolved.HistoryLen < len(body.Messages) {
-				incPrompt, incAtt := flattenPromptMessages(body.Messages[resolved.HistoryLen:], nil)
-				incPrompt = strings.TrimSpace(incPrompt)
-				if incPrompt != "" {
-					answerPrompt = incPrompt
-					body.Attachments = incAtt
-				}
-			}
+	if resolvedHistoryLen > 0 && resolvedHistoryLen < len(body.Messages) {
+		incPrompt, incAtt := flattenPromptMessages(body.Messages[resolvedHistoryLen:], nil)
+		incPrompt = strings.TrimSpace(incPrompt)
+		if incPrompt != "" {
+			answerPrompt = incPrompt
+			body.Attachments = incAtt
 		}
 	}
-	if body.AccountID == "" && s.contextAffinity != nil {
+	if scope == nil && !tempSession && body.AccountID == "" && s.contextAffinity != nil {
 		if affID, ok := s.contextAffinity.Resolve(s, r, &body); ok && affID != "" {
 			body.AccountID = affID
 			log.Printf("[context-affinity] hit account=%s hash=%s explicit=%q", affID, contextHash(body.Messages), r.Header.Get(sessionHeaderName))
@@ -2323,10 +2441,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// No verified upstream signal identifies an unusable conversation, so errors retain this binding.
 	conversationBound := body.ConversationID != ""
 	accountID := body.AccountID
-	// A sticky (non-explicit) binding that points at an unusable account must be
-	// dropped so routing can pick a healthy one. The request also has to be sent
-	// with the full prompt, not the incremental slice that was prepared for the
-	// dead account's conversation.
+	// Unbound sticky routing can move to a healthy account; a conversation binding cannot.
 	rerouteSticky := func() {
 		// Only drop the binding when the account is genuinely unusable; a
 		// transient resolve failure must not wipe the conversation ownership.
@@ -2348,13 +2463,20 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusServiceUnavailable, "account_unavailable", "the account bound to this conversation is disabled; retry after it is re-enabled")
 		return
 	}
-	acc, err := s.resolveAccountCtx(r.Context(), accountID)
+	acc, err := s.resolveModelAccount(r.Context(), accountID, scope)
 	if err != nil && !explicitAccount && !conversationBound && accountID != "" {
 		// The sticky binding could not be resolved; re-route so the request still
 		// has a chance on a healthy account instead of failing outright.
 		log.Printf("[account-route] sticky account %q unusable, re-routing: %v", accountID, err)
 		rerouteSticky()
-		acc, err = s.resolveAccountCtx(r.Context(), "")
+		acc, err = s.resolveModelAccount(r.Context(), "", scope)
+	}
+	if errors.Is(err, errModelAccountUnavailable) {
+		if conversationBound {
+			markConversationBindingRetained(w)
+		}
+		writeModelRouteError(w, err)
+		return
 	}
 	if err != nil {
 		log.Printf("[account-route] resolve failed requested=%q err=%v", accountID, err)
@@ -2362,7 +2484,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			s.writeFailoverExhausted(w, nil)
 			return
 		}
-		writeUpstreamErrorWithAccount(w, err, accountID)
+		if conversationBound {
+			writeBoundConversationErrorWithAccount(w, err, accountID)
+		} else {
+			writeUpstreamErrorWithAccount(w, err, accountID)
+		}
 		return
 	}
 	log.Printf("[account-route] selected id=%q email=%q token_present=%t oid_present=%t tid_present=%t", acc.ID, acc.Email, acc.AccessToken != "", acc.OID != "", acc.TID != "")
@@ -2439,8 +2565,13 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 		return valid, len(rejected)
 	}
-	planningMode := s.settings.get().ToolPlanningMode
 	toolCfg := s.settings.get()
+	planningMode := toolCfg.ToolPlanningMode
+	routerTaskPrompt := answerPrompt
+	if planningMode == "router" {
+		routerTaskPrompt = currentUserTaskPrompt(body.Messages, answerPrompt)
+	}
+	log.Printf("[req-trace] id=%s stage=planning_selected mode=%s tools=%d choice=%s", requestID, planningMode, len(toolMaps), normalizedToolChoiceMode(body.ToolChoice))
 
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 	defer cancel()
@@ -2456,11 +2587,18 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			conversationBound = true
 		}
 	}
-	persistToolCallBinding := func(result chathub.Result, calls []detectedToolCall) {
-		rememberBinding(result)
-		if tempSession || result.ConversationID == "" {
-			return
+	persistToolCallBinding := func(result chathub.Result, calls []detectedToolCall) error {
+		if tempSession {
+			return nil
 		}
+		if result.ConversationID == "" {
+			return errors.New("tool calls require a durable chat binding")
+		}
+		if strictModelMode() && routeForResult(result).Verification == "mismatch" {
+			route := routeForResult(result)
+			return strictModelMismatchError{requested: route.RequestedModel, upstream: route.UpstreamModel}
+		}
+		rememberBinding(result)
 		toolCalls := make([]map[string]any, 0, len(calls))
 		for _, raw := range toolCallMaps(calls) {
 			if call, ok := raw.(map[string]any); ok {
@@ -2471,13 +2609,16 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		historyBody.Messages = append(cloneMessages(body.Messages), oaiMsg{Role: "assistant", ToolCalls: toolCalls, ReasoningContent: sanitizePublicReasoningText(result.Reasoning)})
 		bindingResult := result
 		bindingResult.Text = ""
-		s.bindConversation(acc, &historyBody, r, bindingResult, prompt, startedAt)
+		if err := s.bindConversation(acc, &historyBody, r, bindingResult, prompt, startedAt, calls); err != nil {
+			return err
+		}
 		if body.User != "" {
 			s.userSessions.Put(tenantFromRequest(r), body.User, result.ConversationID, result.SessionID, acc.ID)
 		}
 		if body.SessionKey != "" {
 			s.sessions.upsert(conversation{ID: body.SessionKey, AccountID: acc.ID, ConversationID: result.ConversationID, SessionID: result.SessionID, Title: prompt})
 		}
+		return nil
 	}
 	// The stream is opened by the actual response path below. Do not emit a
 	// tool preamble here: a request may contain tools in its schema while still
@@ -2491,13 +2632,17 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		// Only fall through to text streaming when the router explicitly selects
 		// no tool; this prevents a natural-language preamble from becoming a
 		// completed assistant turn with the actual call lost.
-		routePrompt := modelToolRouterPrompt(answerPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
-		log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d", requestID, len(routePrompt))
+		routePrompt := modelToolRouterPrompt(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
+		log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d tools=%d choice=%s", requestID, len(routePrompt), len(toolMaps), normalizedToolChoiceMode(body.ToolChoice))
 		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, boundRequest(routePrompt))
 		log.Printf("[req-trace] id=%s stage=router_return elapsed_ms=%d err=%t", requestID, time.Since(startedAt).Milliseconds(), routeErr != nil)
 		if routeErr != nil {
 			log.Printf("[tool-router] failed account=%s err=%v", acc.ID, routeErr)
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "tool router: "+routeErr.Error())
+			if conversationBound {
+				writeBoundConversationErrorWithAccount(w, routeErr, acc.ID)
+			} else {
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "tool router: "+routeErr.Error())
+			}
 			return
 		}
 		rememberBinding(routeRes)
@@ -2524,17 +2669,20 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 				calls = calls[:1]
 			}
-			persistToolCallBinding(routeRes, calls)
-			_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), true, body.shouldSendStreamUsage(), calls, routeRes)
+			if err := persistToolCallBinding(routeRes, calls); err != nil {
+				writeToolCallDeliveryError(w, nil, err)
+				return
+			}
+			_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), true, body.shouldSendStreamUsage(), calls, routeRes, routeForResult(routeRes))
 			return
 		}
 	}
 	if body.Stream {
-		answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+		answerReq := buildAnswerRequest(routerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 		answerReq.DisableWebSearch = disableWebSearch
 		answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 		answerPrompt = answerReq.Text
-		log.Printf("[req-trace] id=%s stage=answer_start prompt_len=%d native_tools=%d mcp=%s", requestID, len(answerPrompt), len(answerReq.Tools), mcpServerURL)
+		log.Printf("[req-trace] id=%s stage=answer_start planning=%s prompt_len=%d native_tools=%d declared_tools=%d mcp=%s", requestID, planningMode, len(answerPrompt), len(answerReq.Tools), len(toolMaps), mcpServerURL)
 		id := "chatcmpl-" + uuid.NewString()
 		model := firstNonEmpty(body.Model, "m365-copilot")
 		flusher, ok := w.(http.Flusher)
@@ -2565,9 +2713,36 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}()
 		var text strings.Builder
 		var pending strings.Builder
+		var noToolMarker strings.Builder
 		var streamedTools []detectedToolCall
 		first := true
+		strictRoute := strictModelMode()
+		bufferAnswer := strictRoute
+		var routeBuffer modelRouteBuffer
+		if bufferAnswer {
+			routeBuffer = newModelRouteBuffer(maxStrictModelRouteBuffer)
+		}
+		writeDelta := func(delta map[string]any) error {
+			if err := r.Context().Err(); err != nil {
+				return err
+			}
+			if first {
+				delta["role"] = "assistant"
+				first = false
+			}
+			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
+			return sw.data(mustJSON(chunk))
+		}
 		identityFilter := newPublicIdentityStreamFilter(model)
+		writeText := func(part string) error {
+			if part == "" {
+				return nil
+			}
+			if bufferAnswer {
+				return routeBuffer.Add("content", part)
+			}
+			return writeDelta(map[string]any{"content": part})
+		}
 		emitText := func(part string) error {
 			if part == "" {
 				return nil
@@ -2576,19 +2751,29 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if part == "" {
 				return nil
 			}
-			if err := r.Context().Err(); err != nil {
-				return err
+			if planningMode == "router" && len(toolMaps) > 0 {
+				noToolMarker.WriteString(part)
+				buffered := noToolMarker.String()
+				if len(buffered) <= len("NO_TOOL_NEEDED") && strings.EqualFold("NO_TOOL_NEEDED"[:len(buffered)], buffered) {
+					return nil
+				}
+				keep := 0
+				for size := min(len("NO_TOOL_NEEDED")-1, len(buffered)); size > 0; size-- {
+					if strings.EqualFold(buffered[len(buffered)-size:], "NO_TOOL_NEEDED"[:size]) {
+						keep = size
+						break
+					}
+				}
+				part = buffered[:len(buffered)-keep]
+				noToolMarker.Reset()
+				noToolMarker.WriteString(buffered[len(buffered)-keep:])
 			}
-			delta := map[string]any{"content": part}
-			if first {
-				delta["role"] = "assistant"
-				first = false
-			}
-			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
-			if err := sw.data(mustJSON(chunk)); err != nil {
-				return err
-			}
-			return nil
+			return writeText(part)
+		}
+		flushNoToolMarker := func() error {
+			part := noToolMarker.String()
+			noToolMarker.Reset()
+			return writeText(part)
 		}
 		reasoningFilter := newPublicReasoningStreamFilter()
 		emitReasoning := func(part string) error {
@@ -2598,13 +2783,17 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if err := r.Context().Err(); err != nil {
 				return err
 			}
-			delta := map[string]any{"reasoning_content": part}
-			if first {
-				delta["role"] = "assistant"
-				first = false
+			if bufferAnswer {
+				return routeBuffer.Add("reasoning_content", part)
 			}
-			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
-			return sw.data(mustJSON(chunk))
+			return writeDelta(map[string]any{"reasoning_content": part})
+		}
+		resetRouteBuffer := func() {
+			routeBuffer.Reset()
+			identityFilter = newPublicIdentityStreamFilter(model)
+			reasoningFilter = newPublicReasoningStreamFilter()
+			first = true
+			noToolMarker.Reset()
 		}
 		res, err := s.chatWithAccountEvents(ctx, acc.ID, account, answerReq, func(ev chathub.StreamEvent) error {
 			if ev.Kind == "reasoning" {
@@ -2645,7 +2834,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			_ = origErr
 			succeeded := false
 			for {
-				next, ok := s.nextHealthyExcluding(tried)
+				next, ok := s.nextHealthyExcluding(tried, scope)
 				if !ok {
 					// no healthy alternative, will report exhausted below
 					break
@@ -2657,6 +2846,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
+				resetRouteBuffer()
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, func(ev chathub.StreamEvent) error {
 					if ev.Kind == "tool" && ev.ToolName != "" && len(ev.Arguments) > 0 {
@@ -2722,7 +2912,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 			if !succeeded && isThrottledForFailover(err) && len(attempted) > 1 {
 				// check if no healthy left
-				if _, ok := s.nextHealthyExcluding(tried); !ok {
+				if _, ok := s.nextHealthyExcluding(tried, scope); !ok {
 					s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
 					_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "所有账号均触发限流，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"}, "total_accounts": len(s.tokens.List()), "throttled_accounts": func() int { _, t, _, _ := s.failoverStats(attempted); return t }(), "healthy_accounts": func() int { _, _, h, _ := s.failoverStats(attempted); return h }(), "attempted_accounts": len(attempted), "failover_status": "exhausted"})+"\n\n")
 					_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
@@ -2731,13 +2921,14 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 		} else if err != nil && !conversationBound && text.Len() == 0 && len(streamedTools) == 0 && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
 			originalErr := err
-			next, nerr := s.nextHealthyAccount(acc.ID)
+			next, nerr := s.nextHealthyAccount(acc.ID, scope)
 			if nerr == nil {
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
+				resetRouteBuffer()
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				defer cancel2()
 				res2, err2 := s.chatWithAccountEvents(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, func(ev chathub.StreamEvent) error {
@@ -2808,15 +2999,19 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
 				s.accountPool.MarkImageLimited(acc.ID)
 			}
-			if convReused {
-				s.invalidateConvCache(acc.ID, convCacheModel)
-			}
 			msg := upstreamError(err)
 			if IsRateLimited(err) {
 				msg = "upstream is rate limiting; try again shortly"
 			}
 			if errors.Is(err, chathub.ErrOffensiveContent) {
 				msg = "M365 content policy flagged this request as offensive"
+			}
+			if conversationBound {
+				if !sw.isCommitted() {
+					applyM365Headers(w, err, acc.ID)
+					markConversationBindingRetained(w)
+				}
+				msg = continuationErrorMessage(msg)
 			}
 			msg = sanitizePublicInternalText(msg)
 			// Nothing has been written yet, so the failure can still be reported
@@ -2826,11 +3021,24 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				writeOpenAIError(w, upstreamStatus(err), streamErrorCode(err), msg)
 				return
 			}
-			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err))
+			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err, conversationBound))
+			errorFinish := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "error"}}}
+			_ = sw.data(mustJSON(errorFinish))
 			_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
 			return
 		}
 		rememberBinding(res)
+		if strictRoute && routeForResult(res).Verification == "mismatch" {
+			route := routeForResult(res)
+			message := "requested model " + route.RequestedModel + " but upstream confirmed " + route.UpstreamModel
+			if !sw.isCommitted() {
+				writeOpenAIError(w, http.StatusBadGateway, "model_mismatch", message)
+				return
+			}
+			_ = sw.data(mustJSON(map[string]any{"error": map[string]any{"message": message, "type": "model_mismatch", "code": "model_mismatch"}}))
+			_ = sw.data("[DONE]")
+			return
+		}
 		s.accountPool.MarkSuccess(acc.ID)
 		s.applyResultMetering(acc.ID, res)
 		if isContentPolicyBlock(res.Text) {
@@ -2849,12 +3057,45 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			text.WriteString(res.Text)
 			pending.WriteString(res.Text)
 		}
+		if planningMode == "router" && isNoToolNeededResponse(text.String()) && len(streamedTools) == 0 {
+			log.Printf("[tool-router] final stream was the internal no-tool marker; retrying as a user-facing answer")
+			retryReq := answerReq
+			retryReq.ConversationID = body.ConversationID
+			retryReq.SessionID = body.SessionID
+			retryReq.Text += "\nRECOVERY: The previous response was the internal routing marker NO_TOOL_NEEDED, not an answer. Respond directly to the user in the requested language. Do not repeat the marker or any tool-routing instructions."
+			resetRouteBuffer()
+			text.Reset()
+			pending.Reset()
+			retryRes, retryErr := s.chatWithAccount(ctx, acc.ID, account, retryReq)
+			if retryErr != nil {
+				if conversationBound {
+					writeBoundConversationErrorWithAccount(w, retryErr, acc.ID)
+				} else {
+					writeUpstreamErrorWithAccount(w, retryErr, acc.ID)
+				}
+				return
+			}
+			if strictRoute && routeForResult(retryRes).Verification == "mismatch" {
+				route := routeForResult(retryRes)
+				writeOpenAIError(w, http.StatusBadGateway, "model_mismatch", fmt.Sprintf("requested model %q but upstream confirmed %q", route.RequestedModel, route.UpstreamModel))
+				return
+			}
+			if isNoToolNeededResponse(retryRes.Text) {
+				writeOpenAIError(w, http.StatusBadGateway, "upstream_invalid_completion", "upstream returned an internal tool-routing marker instead of a user-facing answer; retry the request")
+				return
+			}
+			res = retryRes
+			rememberBinding(res)
+			text.WriteString(res.Text)
+			pending.WriteString(res.Text)
+		}
 		rawCalls := streamedTools
 		if len(rawCalls) == 0 {
 			rawCalls = fencedToolCalls(text.String(), toolMaps, body.ToolChoice)
 		}
 		calls, rejected := validateCalls("stream", rawCalls)
-		toolResult := chathub.Result{Text: text.String()}
+		toolResult := res
+		toolResult.Text = text.String()
 		if len(calls) == 0 && rejected > 0 {
 			// A native ChatHub event can contain a fabricated or empty tool name.
 			// Do not leak it to the local runner: ask the model to remap the intent
@@ -2892,19 +3133,57 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 				calls = calls[:1]
 			}
-			persistToolCallBinding(toolResult, calls)
-			_ = writeToolResponse(w, id, model, true, body.shouldSendStreamUsage(), calls, toolResult)
+			if err := persistToolCallBinding(toolResult, calls); err != nil {
+				writeToolCallDeliveryError(w, sw, err)
+				return
+			}
+			_ = writeToolResponse(w, id, model, true, body.shouldSendStreamUsage(), calls, toolResult, routeForResult(toolResult))
 			return
 		}
 		if err := emitText(pending.String()); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write err=%v", requestID, err)
 			return
 		}
+		if err := flushNoToolMarker(); err != nil {
+			log.Printf("[req-trace] id=%s stage=stream_write_marker err=%v", requestID, err)
+			return
+		}
 		if err := emitReasoning(reasoningFilter.Flush()); err != nil {
 			log.Printf("[req-trace] id=%s stage=stream_write_reasoning err=%v", requestID, err)
 			return
 		}
-		finishChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}}
+		if bufferAnswer {
+			if strictRoute {
+				if tail := identityFilter.Flush(); tail != "" {
+					if err := routeBuffer.Add("content", tail); err != nil {
+						writeOpenAIError(w, http.StatusBadGateway, "model_route_buffer_error", err.Error())
+						return
+					}
+				}
+			}
+			if err := routeBuffer.Flush(func(field, content string) error {
+				for len(content) > 0 {
+					end := min(len(content), 4096)
+					for end < len(content) && !utf8.RuneStart(content[end]) {
+						end++
+					}
+					delta := map[string]any{field: content[:end]}
+					if first {
+						delta["role"] = "assistant"
+						first = false
+					}
+					chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
+					if err := sw.data(mustJSON(chunk)); err != nil {
+						return err
+					}
+					content = content[end:]
+				}
+				return nil
+			}); err != nil {
+				return
+			}
+		}
+		finishChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "m365": map[string]any{"model_route": routeForResult(res).metadata()}}
 		if res.Throttling != nil {
 			finishChunk["x_m365_throttling"] = res.Throttling
 		}
@@ -2931,12 +3210,12 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// Ask the upstream model to select and validate the next tool. The gateway
 	// remains tool-agnostic; it only validates and serializes the decision.
 	if planningMode == "router" && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
-		routePrompt := modelToolRouterPrompt(answerPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
+		routePrompt := modelToolRouterPrompt(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
 		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, boundRequest(routePrompt))
 		if routeErr != nil {
 			s.accountPool.MarkFailure(acc.ID, routeErr, s.getRateLimitCooldown())
-			if !conversationBound && IsFailoverRetriable(routeErr) {
-				next, nerr := s.nextHealthyAccount(acc.ID)
+			if !conversationBound && (scope == nil || !explicitAccount) && IsFailoverRetriable(routeErr) {
+				next, nerr := s.nextHealthyAccount(acc.ID, scope)
 				if nerr == nil {
 					ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 					defer cancel2()
@@ -2951,7 +3230,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 			if routeErr != nil {
 				if conversationBound {
-					writeUpstreamErrorWithAccount(w, routeErr, acc.ID)
+					writeBoundConversationErrorWithAccount(w, routeErr, acc.ID)
 					return
 				}
 				msg := upstreamError(routeErr)
@@ -2987,8 +3266,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 				calls = calls[:1]
 			}
-			persistToolCallBinding(routeRes, calls)
-			_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.Stream, body.shouldSendStreamUsage(), calls, routeRes)
+			if err := persistToolCallBinding(routeRes, calls); err != nil {
+				writeToolCallDeliveryError(w, nil, err)
+				return
+			}
+			_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.Stream, body.shouldSendStreamUsage(), calls, routeRes, routeForResult(routeRes))
 			return
 		}
 		if fmt.Sprint(body.ToolChoice) == "required" {
@@ -3011,8 +3293,11 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 						calls = calls[:1]
 					}
-					persistToolCallBinding(retryRes, calls)
-					_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.Stream, body.shouldSendStreamUsage(), calls, retryRes)
+					if err := persistToolCallBinding(retryRes, calls); err != nil {
+						writeToolCallDeliveryError(w, nil, err)
+						return
+					}
+					_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.Stream, body.shouldSendStreamUsage(), calls, retryRes, routeForResult(retryRes))
 					return
 				}
 			}
@@ -3020,7 +3305,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return
 		}
 	}
-	answerReq := buildAnswerRequest(answerPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+	answerReq := buildAnswerRequest(routerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 	answerReq.DisableWebSearch = disableWebSearch
 	answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 	answerPrompt = answerReq.Text
@@ -3058,19 +3343,67 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		}
 		contentFilter := newPublicIdentityStreamFilter(firstNonEmpty(body.Model, defaultPublicModelName))
 		reasoningFilter := newPublicReasoningStreamFilter()
+		strictRoute := strictModelMode()
+		var bufferedText, bufferedReasoning strings.Builder
+		bufferedBytes := 0
 		streamedContentLen := 0
+		appendBuffer := func(dst *strings.Builder, text string) error {
+			if bufferedBytes+len(text) > maxStrictModelRouteBuffer {
+				return errors.New("strict model route buffer limit exceeded")
+			}
+			bufferedBytes += len(text)
+			_, err := dst.WriteString(text)
+			return err
+		}
+		resetStreamState := func() {
+			bufferedText.Reset()
+			bufferedReasoning.Reset()
+			bufferedBytes = 0
+			streamedContentLen = 0
+			firstDelta = true
+			contentFilter = newPublicIdentityStreamFilter(firstNonEmpty(body.Model, defaultPublicModelName))
+			reasoningFilter = newPublicReasoningStreamFilter()
+		}
+		emitOrBuffer := func(key, text string) error {
+			if !strictRoute {
+				return writeChunk(map[string]any{key: text})
+			}
+			if key == "content" {
+				return appendBuffer(&bufferedText, text)
+			}
+			return appendBuffer(&bufferedReasoning, text)
+		}
 		onDelta := func(content string) error {
 			if content = contentFilter.Push(content); content != "" {
 				streamedContentLen += len(content)
-				return writeChunk(map[string]any{"content": content})
+				return emitOrBuffer("content", content)
 			}
 			return nil
 		}
 		onReasoning := func(reasoning string) error {
 			if reasoning = reasoningFilter.Push(reasoning); reasoning != "" {
-				return writeChunk(map[string]any{"reasoning_content": reasoning})
+				return emitOrBuffer("reasoning_content", reasoning)
 			}
 			return nil
+		}
+		writeBuffered := func(key, text string) error {
+			for len(text) > 0 {
+				end := min(len(text), 4096)
+				for end < len(text) && !utf8.RuneStart(text[end]) {
+					end++
+				}
+				if err := writeChunk(map[string]any{key: text[:end]}); err != nil {
+					return err
+				}
+				text = text[end:]
+			}
+			return nil
+		}
+		flushBuffered := func() error {
+			if err := writeBuffered("content", bufferedText.String()); err != nil {
+				return err
+			}
+			return writeBuffered("reasoning_content", bufferedReasoning.String())
 		}
 		res, err = s.chatWithAccountReasoning(ctx, acc.ID, account, answerReq, onDelta, onReasoning)
 		if err != nil && !conversationBound && !sw2.isCommitted() && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
@@ -3078,7 +3411,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			attempted := []string{acc.ID}
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
 			for {
-				next, ok := s.nextHealthyExcluding(tried)
+				next, ok := s.nextHealthyExcluding(tried, scope)
 				if !ok {
 					break
 				}
@@ -3089,6 +3422,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
+				resetStreamState()
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				res2, err2 := s.chatWithAccountReasoning(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onDelta, onReasoning)
 				cancel2()
@@ -3114,7 +3448,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				break
 			}
 			if err != nil && isThrottledForFailover(err) {
-				if _, ok := s.nextHealthyExcluding(tried); !ok {
+				if _, ok := s.nextHealthyExcluding(tried, scope); !ok {
 					_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(map[string]any{"error": map[string]any{"message": "所有账号均触发限流，请稍后重试", "type": "rate_limit_error", "code": "rate_limit_exhausted"}, "total_accounts": len(s.tokens.List()), "throttled_accounts": func() int { _, t, _, _ := s.failoverStats(attempted); return t }(), "healthy_accounts": func() int { _, _, h, _ := s.failoverStats(attempted); return h }(), "attempted_accounts": len(attempted), "failover_status": "exhausted"})+"\n\n")
 					_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
 					return
@@ -3122,13 +3456,14 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			}
 		} else if err != nil && !conversationBound && !sw2.isCommitted() && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
 			originalErr := err
-			next, nerr := s.nextHealthyAccount(acc.ID)
+			next, nerr := s.nextHealthyAccount(acc.ID, scope)
 			if nerr == nil {
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
 					failoverReq.ConversationID = ""
 					failoverReq.SessionID = ""
 				}
+				resetStreamState()
 				ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 				defer cancel2()
 				if res2, err2 := s.chatWithAccountReasoning(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, failoverReq, onDelta, onReasoning); err2 == nil {
@@ -3153,24 +3488,34 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				}
 			}
 		}
+		if err == nil && strictRoute && routeForResult(res).Verification == "mismatch" {
+			route := routeForResult(res)
+			writeOpenAIError(w, http.StatusBadGateway, "model_mismatch", fmt.Sprintf("requested model %q but upstream confirmed %q", route.RequestedModel, route.UpstreamModel))
+			return
+		}
 		if err == nil {
 			if content := contentFilter.Flush(); content != "" {
 				streamedContentLen += len(content)
-				if writeErr := writeChunk(map[string]any{"content": content}); writeErr != nil {
+				if writeErr := emitOrBuffer("content", content); writeErr != nil {
 					return
 				}
 			}
 			if reasoning := reasoningFilter.Flush(); reasoning != "" {
-				if writeErr := writeChunk(map[string]any{"reasoning_content": reasoning}); writeErr != nil {
+				if writeErr := emitOrBuffer("reasoning_content", reasoning); writeErr != nil {
 					return
 				}
 			}
 			res.Text = sanitizePublicAssistantTextForModel(res.Text, body.Model)
 			if fallback := streamFinalResultFallback(streamedContentLen, res.Text); fallback != "" {
-				if writeErr := writeChunk(map[string]any{"content": fallback}); writeErr != nil {
+				if writeErr := emitOrBuffer("content", fallback); writeErr != nil {
 					return
 				}
 				streamedContentLen += len(fallback)
+			}
+			if strictRoute {
+				if writeErr := flushBuffered(); writeErr != nil {
+					return
+				}
 			}
 			res.Reasoning = sanitizePublicReasoningText(res.Reasoning)
 			s.accountPool.MarkSuccess(acc.ID)
@@ -3196,9 +3541,6 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if errors.Is(err, chathub.ErrImageLimit) && s.accountPool != nil {
 				s.accountPool.MarkImageLimited(acc.ID)
 			}
-			if convReused {
-				s.invalidateConvCache(acc.ID, convCacheModel)
-			}
 			msg := upstreamError(err)
 			if IsRateLimited(err) {
 				msg = "upstream is rate limiting; try again shortly"
@@ -3206,12 +3548,19 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if errors.Is(err, chathub.ErrOffensiveContent) {
 				msg = "M365 content policy flagged this request as offensive"
 			}
+			if conversationBound {
+				if !sw2.isCommitted() {
+					applyM365Headers(w, err, acc.ID)
+					markConversationBindingRetained(w)
+				}
+				msg = continuationErrorMessage(msg)
+			}
 			msg = sanitizePublicInternalText(msg)
 			if !sw2.isCommitted() {
 				writeOpenAIError(w, upstreamStatus(err), streamErrorCode(err), msg)
 				return
 			}
-			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err))
+			_ = sseRaw(r.Context(), w, flusher, sseUpstreamError(r, flusher, err, conversationBound))
 		}
 		pt := EstimateTokens(prompt)
 		ct := EstimateTokens(res.Text)
@@ -3223,7 +3572,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		if err != nil {
 			finish = "error"
 		}
-		usageChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": finish}}, "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
+		usageChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": finish}}, "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}, "m365": map[string]any{"model_route": routeForResult(res).metadata()}}
 		if res.Throttling != nil {
 			usageChunk["x_m365_throttling"] = res.Throttling
 		}
@@ -3237,7 +3586,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		}
 	} else {
 		res, err = s.chatWithAccount(ctx, acc.ID, account, answerReq)
-		if IsEmptyCompletion(err) && tone != "magic" {
+		if scope == nil && shouldRetryMagicTone(tone, err) {
 			log.Printf("[tone-fallback] tone=%q returned empty, retrying with magic", tone)
 			magicReq := answerReq
 			magicReq.Tone = "magic"
@@ -3246,12 +3595,24 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				err = nil
 			}
 		}
+		if err == nil && planningMode == "router" && isNoToolNeededResponse(res.Text) {
+			log.Printf("[tool-router] final answer was the internal no-tool marker; retrying as a user-facing answer")
+			retryReq := answerReq
+			retryReq.Text += "\nRECOVERY: The previous response was the internal routing marker NO_TOOL_NEEDED, not an answer. Respond directly to the user in the requested language. Do not repeat the marker or any tool-routing instructions."
+			retryRes, retryErr := s.chatWithAccount(ctx, acc.ID, account, retryReq)
+			if retryErr != nil {
+				err = retryErr
+			} else {
+				res = retryRes
+				rememberBinding(res)
+			}
+		}
 		if err != nil && !conversationBound && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && isThrottledForFailover(err) {
 			tried := map[string]bool{acc.ID: true}
 			attempted := []string{acc.ID}
 			s.accountPool.MarkFailure(acc.ID, err, s.getRateLimitCooldown())
 			for {
-				next, ok := s.nextHealthyExcluding(tried)
+				next, ok := s.nextHealthyExcluding(tried, scope)
 				if !ok {
 					s.writeFailoverExhausted(w, attempted)
 					return
@@ -3288,14 +3649,14 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				break
 			}
 			if err != nil && isThrottledForFailover(err) {
-				if _, ok := s.nextHealthyExcluding(tried); !ok {
+				if _, ok := s.nextHealthyExcluding(tried, scope); !ok {
 					s.writeFailoverExhausted(w, attempted)
 					return
 				}
 			}
 		} else if err != nil && !conversationBound && !convReused && body.AccountID == "" && (body.ConversationID == "" || body.ConversationID == resolvedConversationID) && IsAuthFailure(err) {
 			originalErr := err
-			next, nerr := s.nextHealthyAccount(acc.ID)
+			next, nerr := s.nextHealthyAccount(acc.ID, scope)
 			if nerr == nil {
 				failoverReq := answerReq
 				if body.ConversationID == resolvedConversationID {
@@ -3337,7 +3698,20 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			s.writeFailoverExhausted(w, []string{acc.ID})
 			return
 		}
-		writeUpstreamErrorWithAccount(w, err, acc.ID)
+		if conversationBound {
+			writeBoundConversationErrorWithAccount(w, err, acc.ID)
+		} else {
+			writeUpstreamErrorWithAccount(w, err, acc.ID)
+		}
+		return
+	}
+	if strictModelMode() && routeForResult(res).Verification == "mismatch" {
+		route := routeForResult(res)
+		writeOpenAIError(w, http.StatusBadGateway, "model_mismatch", fmt.Sprintf("requested model %q but upstream confirmed %q", route.RequestedModel, route.UpstreamModel))
+		return
+	}
+	if planningMode == "router" && isNoToolNeededResponse(res.Text) {
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_invalid_completion", "upstream returned an internal tool-routing marker instead of a user-facing answer; retry the request")
 		return
 	}
 	rememberBinding(res)
@@ -3411,8 +3785,11 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 				calls = calls[:1]
 			}
-			persistToolCallBinding(res, calls)
-			_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res)
+			if err := persistToolCallBinding(res, calls); err != nil {
+				writeToolCallDeliveryError(w, nil, err)
+				return
+			}
+			_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res, routeForResult(res))
 			return
 		}
 	}
@@ -3424,8 +3801,11 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			if body.ParallelToolCalls != nil && !*body.ParallelToolCalls && len(calls) > 1 {
 				calls = calls[:1]
 			}
-			persistToolCallBinding(res, calls)
-			_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res)
+			if err := persistToolCallBinding(res, calls); err != nil {
+				writeToolCallDeliveryError(w, nil, err)
+				return
+			}
+			_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, res, routeForResult(res))
 			return
 		}
 	}
@@ -3453,8 +3833,11 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 					calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
 				}
 				calls = limitToolCalls(calls, adaptiveToolCallLimit(calls, configuredToolCallLimit(s.settings)))
-				persistToolCallBinding(routeRes, calls)
-				_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, routeRes)
+				if err := persistToolCallBinding(routeRes, calls); err != nil {
+					writeToolCallDeliveryError(w, nil, err)
+					return
+				}
+				_ = writeToolResponse(w, id, model, body.Stream, body.shouldSendStreamUsage(), calls, routeRes, routeForResult(routeRes))
 				return
 			}
 		}
@@ -3518,7 +3901,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		_ = sw3.data(string(b))
 		pt := EstimateTokens(prompt)
 		ct := EstimateTokens(res.Text)
-		usageChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
+		usageChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}, "m365": map[string]any{"model_route": routeForResult(res).metadata()}}
 		if res.Throttling != nil {
 			usageChunk["x_m365_throttling"] = res.Throttling
 		}
@@ -3579,7 +3962,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			"message":       assistant,
 			"finish_reason": "stop",
 		}},
-		"m365": compatM365Metadata(res),
+		"m365": compatM365Metadata(res, routeForResult(res)),
 		"usage": map[string]any{
 			"prompt_tokens":     pt,
 			"completion_tokens": ct,
@@ -3588,8 +3971,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	})
 }
 
-func (s *Server) writePublicIdentityChatResponse(w http.ResponseWriter, r *http.Request, body *oaiReq, prompt, answer string, startedAt time.Time) {
+func (s *Server) writePublicIdentityChatResponse(w http.ResponseWriter, r *http.Request, body *oaiReq, prompt, answer, tone string, startedAt time.Time) {
 	model := firstNonEmpty(body.Model, defaultPublicModelName)
+	route := modelRoute(model, tone, "")
 	id := "chatcmpl-" + uuid.NewString()
 	created := time.Now().Unix()
 	inputTokens := EstimateTokens(prompt)
@@ -3597,14 +3981,17 @@ func (s *Server) writePublicIdentityChatResponse(w http.ResponseWriter, r *http.
 	usage := map[string]any{"prompt_tokens": inputTokens, "completion_tokens": outputTokens, "total_tokens": inputTokens + outputTokens}
 	if s.usage != nil {
 		s.usage.record(UsageRecord{
-			Time:         time.Now(),
-			APIKeyPrefix: extractAPIKey(r),
-			Model:        model,
-			Endpoint:     "/v1/chat/completions",
-			InputTokens:  inputTokens,
-			OutputTokens: outputTokens,
-			DurationMs:   time.Since(startedAt).Milliseconds(),
-			Status:       http.StatusOK,
+			Time:              time.Now(),
+			APIKeyPrefix:      extractAPIKey(r),
+			Model:             model,
+			ModelVerification: route.Verification,
+			UpstreamTone:      route.UpstreamTone,
+			UpstreamModel:     route.UpstreamModel,
+			Endpoint:          "/v1/chat/completions",
+			InputTokens:       inputTokens,
+			OutputTokens:      outputTokens,
+			DurationMs:        time.Since(startedAt).Milliseconds(),
+			Status:            http.StatusOK,
 		})
 	}
 	if !body.Stream {
@@ -3618,6 +4005,7 @@ func (s *Server) writePublicIdentityChatResponse(w http.ResponseWriter, r *http.
 				"message":       map[string]any{"role": "assistant", "content": answer},
 				"finish_reason": "stop",
 			}},
+			"m365":  compatM365Metadata(chathub.Result{}, route),
 			"usage": usage,
 		})
 		return
@@ -3643,7 +4031,7 @@ func (s *Server) writePublicIdentityChatResponse(w http.ResponseWriter, r *http.
 		}},
 	}
 	_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(chunk)+"\n\n")
-	finish := map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "usage": usage}
+	finish := map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "usage": usage, "m365": compatM365Metadata(chathub.Result{}, route)}
 	_ = sseRaw(r.Context(), w, flusher, "data: "+mustJSON(finish)+"\n\n")
 	_ = sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n")
 }
@@ -3662,9 +4050,9 @@ const sessionHeaderName = "X-M365-Session-Id"
 // bindConversation 在请求完成后登记会话解析器索引与缓存统计，流式与非流式
 // 路径共用。会话为内容键，云端的对话由 auto_cleanup 按 2h 闲置窗口回收，
 // 这里不再做"用完即删"，否则复用永远不可能命中。
-func (s *Server) bindConversation(acc auth.AccountToken, body *oaiReq, r *http.Request, res chathub.Result, prompt string, startedAt time.Time) {
+func (s *Server) bindConversation(acc auth.AccountToken, body *oaiReq, r *http.Request, res chathub.Result, prompt string, startedAt time.Time, pendingCalls ...[]detectedToolCall) error {
 	if res.ConversationID == "" {
-		return
+		return nil
 	}
 	historyBody := *body
 	historyBody.Messages = cloneMessages(body.Messages)
@@ -3675,7 +4063,13 @@ func (s *Server) bindConversation(acc auth.AccountToken, body *oaiReq, r *http.R
 			ReasoningContent: res.Reasoning,
 		})
 	}
-	s.sessionResolver.Bind(res.SessionID, res.ConversationID, acc.ID, &historyBody, "", r)
+	if len(pendingCalls) > 0 {
+		if err := s.sessionResolver.BindPendingToolCalls(res.SessionID, res.ConversationID, acc.ID, &historyBody, pendingCalls[0], r); err != nil {
+			return err
+		}
+	} else {
+		s.sessionResolver.Bind(res.SessionID, res.ConversationID, acc.ID, &historyBody, "", r)
+	}
 	if s.contextAffinity != nil {
 		s.contextAffinity.BindConversation(acc.ID, res.ConversationID, res.SessionID, &historyBody, r)
 	}
@@ -3698,19 +4092,29 @@ func (s *Server) bindConversation(acc auth.AccountToken, body *oaiReq, r *http.R
 	newTokens := EstimateTokens(prompt)
 	sessions := s.sessionResolver.ListSessions()
 	cacheStats.RecordRequest(apiKey, historyTokens > 0, newTokens, historyTokens, len(sessions))
+	effort := body.ReasoningEffort
+	if body.Reasoning != nil && strings.TrimSpace(body.Reasoning.Effort) != "" {
+		effort = body.Reasoning.Effort
+	}
+	tone, _, _ := s.requestModelRoute(body.Model, effort)
+	route := modelRoute(firstNonEmpty(body.Model, defaultPublicModelName), tone, res.ConfirmedModelID)
 	s.usage.record(UsageRecord{
-		Time:         time.Now(),
-		APIKeyPrefix: apiKey,
-		AccountEmail: acc.Email,
-		Model:        firstNonEmpty(body.Model, "m365-copilot"),
-		Endpoint:     "/v1/chat/completions",
-		Stream:       body.Stream,
-		InputTokens:  newTokens,
-		OutputTokens: EstimateTokens(res.Text),
-		CacheTokens:  historyTokens,
-		DurationMs:   time.Since(startedAt).Milliseconds(),
-		Status:       200,
+		Time:              time.Now(),
+		APIKeyPrefix:      apiKey,
+		AccountEmail:      acc.Email,
+		Model:             firstNonEmpty(body.Model, "m365-copilot"),
+		ModelVerification: route.Verification,
+		UpstreamTone:      route.UpstreamTone,
+		UpstreamModel:     route.UpstreamModel,
+		Endpoint:          "/v1/chat/completions",
+		Stream:            body.Stream,
+		InputTokens:       newTokens,
+		OutputTokens:      EstimateTokens(res.Text),
+		CacheTokens:       historyTokens,
+		DurationMs:        time.Since(startedAt).Milliseconds(),
+		Status:            200,
 	})
+	return nil
 }
 
 func extractAPIKey(r *http.Request) string {

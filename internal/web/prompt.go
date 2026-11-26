@@ -20,6 +20,27 @@ func flattenAtomsAlias(atoms []contextAtom, attachments []chathub.Attachment) (s
 	return flattenAtoms(atoms, attachments)
 }
 
+func currentUserTaskPrompt(messages []oaiMsg, fallback string) string {
+	active := activeMessages(messages)
+	current := make([]oaiMsg, 0, len(messages))
+	for _, message := range messages {
+		switch strings.ToLower(strings.TrimSpace(message.Role)) {
+		case "system", "developer":
+			current = append(current, message)
+		}
+	}
+	for _, message := range active {
+		if strings.EqualFold(strings.TrimSpace(message.Role), "user") {
+			current = append(current, message)
+		}
+	}
+	prompt, _ := flattenPromptMessages(current, nil)
+	if strings.TrimSpace(prompt) == "" {
+		return fallback
+	}
+	return prompt
+}
+
 func flattenPromptMessages(messages []oaiMsg, attachments []chathub.Attachment) (string, []chathub.Attachment) {
 	var systemParts []string
 	var rest []oaiMsg

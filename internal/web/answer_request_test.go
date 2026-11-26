@@ -25,8 +25,8 @@ func TestBuildAnswerRequestRouterOmitsNativePlugins(t *testing.T) {
 	if len(req.Tools) != 0 || req.ToolChoice != nil {
 		t.Fatalf("router answer leaked native tools: tools=%d choice=%#v", len(req.Tools), req.ToolChoice)
 	}
-	if req.Text != "[user]\nhello" {
-		t.Fatalf("empty ledger changed answer prompt: %q", req.Text)
+	if !strings.HasPrefix(req.Text, "[user]\nhello\nFINAL USER-FACING ANSWER:") || strings.Contains(req.Text, "EVIDENCE_LEDGER:") {
+		t.Fatalf("router answer lost its user-facing instruction or added empty-ledger evidence: %q", req.Text)
 	}
 }
 
@@ -40,7 +40,7 @@ func TestBuildAnswerRequestNativeForwardsTools(t *testing.T) {
 func TestBuildAnswerRequestAddsCompletedEvidence(t *testing.T) {
 	ledger := agentLedger{Completed: []toolEvidence{{ID: "call_1", Name: "read_file", Arguments: `{}`, Result: "ok"}}}
 	req := buildAnswerRequest("[user]\nsummarize", "magic", answerRequestTestBody(), ledger, "router", "", runtimeSettings{}, chathub.FeatureFlags{}, chathubLocale{}, false)
-	for _, want := range []string{"EVIDENCE_LEDGER:", "Report only actions supported by completed tool results"} {
+	for _, want := range []string{"EVIDENCE_LEDGER:", "Report only actions supported by completed tool results", "FINAL USER-FACING ANSWER", "Never emit the gateway's internal NO_TOOL_NEEDED or CALL_TOOL control text", "language they requested", "structured tool call"} {
 		if !strings.Contains(req.Text, want) {
 			t.Fatalf("answer prompt missing %q: %s", want, req.Text)
 		}

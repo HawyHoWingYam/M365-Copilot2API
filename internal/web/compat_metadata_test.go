@@ -19,6 +19,18 @@ func TestCompatMetadataHidesEventsByDefault(t *testing.T) {
 	}
 }
 
+func TestCompatMetadataReportsModelRoute(t *testing.T) {
+	t.Setenv("M365_INCLUDE_UPSTREAM_EVENTS", "")
+	metadata := compatM365Metadata(chathub.Result{}, modelRoute("gpt-6.1-sol", "Gpt_61_Sol_Reasoning", ""))
+	route, ok := metadata["model_route"].(map[string]any)
+	if !ok || route["requested_model"] != "gpt-6.1-sol" || route["upstream_tone"] != "Gpt_61_Sol_Reasoning" || route["verification"] != "unverified" {
+		t.Fatalf("model route metadata=%#v", metadata["model_route"])
+	}
+	if route["upstream_model"] != nil {
+		t.Fatalf("unverified metadata fabricated upstream model: %#v", route)
+	}
+}
+
 func TestCompatMetadataEventsAreExplicitOptIn(t *testing.T) {
 	t.Setenv("M365_INCLUDE_UPSTREAM_EVENTS", "true")
 	res := chathub.Result{Events: []json.RawMessage{json.RawMessage(`{"type":1}`)}}

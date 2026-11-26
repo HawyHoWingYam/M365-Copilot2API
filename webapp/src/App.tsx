@@ -4,7 +4,7 @@ import {
   LayoutDashboard, ChartLine, Users, KeyRound, MessageSquare,
   Globe, Settings, LogOut,
 } from "lucide-react";
-import { api, isLoggedIn, login, wantsRemember, setRemember as setRememberPref } from "./api";
+import { api, login, wantsRemember, setRemember as setRememberPref } from "./api";
 import { t, setLocale, getLocale, detectLocale, LOCALES, type Locale } from "./i18n";
 import { ToastHost, useToasts } from "./components";
 import { DashboardPage } from "./pages/Dashboard";
@@ -26,9 +26,10 @@ const NAV = [
 ] as const;
 
 type PageId = (typeof NAV)[number]["id"];
+type AuthState = "checking" | "login" | "change-password" | "console";
 
 export default function App() {
-  const [authed, setAuthed] = useState<boolean>(() => isLoggedIn());
+  const [auth, setAuth] = useState<AuthState>("checking");
   const [page, setPage] = useState<PageId>("dashboard");
   const { toasts, push, dismiss } = useToasts();
   const [locale, setLocaleState] = useState<Locale>(getLocale());
@@ -40,16 +41,25 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    fetch("/api/admin/session")
-      .then((r) => r.json())
-      .then((d) => setAuthed(!!d.authenticated))
-      .catch(() => setAuthed(false));
+    let active = true;
+    api("/api/admin/session")
+      .then((session) => {
+        if (!active) return;
+        if (session?.authenticated !== true) setAuth("login");
+        else setAuth(session.must_change_password === true ? "change-password" : "console");
+      })
+      .catch(() => { if (active) setAuth("login"); });
+    return () => { active = false; };
   }, []);
 
-  if (!authed) {
+  if (auth === "checking") return <p role="status">{t("Loading")}</p>;
+
+  if (auth !== "console") {
     return (
       <LoginScreen
-        onSuccess={() => setAuthed(true)}
+        key={auth}
+        mustChange={auth === "change-password"}
+        setAuth={setAuth}
         push={push}
         toasts={toasts}
         dismiss={dismiss}
@@ -104,7 +114,7 @@ export default function App() {
             <button className="btn btn-sm logout-btn" onClick={async () => {
               await api("/api/admin/logout", { method: "POST" }).catch(() => {});
               try { sessionStorage.clear(); } catch {}
-              setAuthed(false);
+              setAuth("login");
             }}>
               <LogOut size={13} /> {t("Log out")}
             </button>
@@ -138,14 +148,16 @@ export default function App() {
 }
 
 function LoginScreen({
-  onSuccess,
+  mustChange,
+  setAuth,
   push,
   toasts,
   dismiss,
   locale,
   onLocale,
 }: {
-  onSuccess: () => void;
+  mustChange: boolean;
+  setAuth: (auth: Exclude<AuthState, "checking">) => void;
   push: (m: string, k?: "success" | "error" | "info") => void;
   toasts: { id: number; message: string; kind: "success" | "error" | "info" }[];
   dismiss: (id: number) => void;
@@ -154,9 +166,10 @@ function LoginScreen({
 }) {
   const [pwd, setPwd] = useState("");
   const [busy, setBusy] = useState(false);
+  const [changeError, setChangeError] = useState("");
   const [remember, setRemember] = useState(wantsRemember());
   const pwdRef = useRef<HTMLInputElement>(null);
-  void locale;
+  const passwordLabel = t(mustChange ? "Current password" : "Password");
   return (
     <div className="app" style={{ display: "grid", placeItems: "center", minHeight: "100vh" }}>
       <motion.div
@@ -170,18 +183,42 @@ function LoginScreen({
           <span className="logo-mark" aria-hidden="true"><span /><span /><span /><span /></span>
           <span style={{ fontSize: 18, fontWeight: 700, letterSpacing: "-0.02em" }}>M365 Copilot2API</span>
         </div>
-        <p style={{ textAlign: "center", color: "var(--muted)", fontSize: 13, margin: "0 0 18px" }}>{t("Administrator Login")}</p>
+        <h1 style={{ textAlign: "center", color: "var(--muted)", fontSize: 13, margin: "0 0 18px" }}>
+          {t(mustChange ? "Change your password to continue" : "Administrator Login")}
+        </h1>
         <form
+          method="post"
           onSubmit={async (e) => {
             e.preventDefault();
             setBusy(true);
             try {
-              setRememberPref(remember);
-              await login(pwd);
-              onSuccess();
-              push(t("Login successful"), "success");
-            } catch (err: any) {
-              push(err?.message === "admin_login_locked" ? t("Too many failed attempts, try again later") : String(err?.message ?? err), "error");
+              if (mustChange) {
+                setChangeError("");
+                const fields = new FormData(e.currentTarget);
+                const newPassword = fields.get("new-password");
+                if (newPassword !== fields.get("confirm-password")) {
+                  setChangeError(t("The new passwords do not match"));
+                  return;
+                }
+                await api("/api/admin/change-password", {
+                  method: "POST",
+                  body: JSON.stringify({ current_password: pwd, new_password: newPassword }),
+                });
+                setAuth("login");
+                push(t("Password changed. Sign in with your new password."), "success");
+              } else {
+                setRememberPref(remember);
+                const session = await login(pwd);
+                if (session.must_change_password === true) setAuth("change-password");
+                else {
+                  setAuth("console");
+                  push(t("Login successful"), "success");
+                }
+              }
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err);
+              if (mustChange) setChangeError(message);
+              else push(message === "admin_login_locked" ? t("Too many failed attempts, try again later") : message, "error");
             } finally {
               setBusy(false);
             }
@@ -195,19 +232,46 @@ function LoginScreen({
             onAnimationStart={(e) => {
               if (e.animationName === "onAutoFillStart") setPwd(pwdRef.current?.value ?? "");
             }}
-            placeholder={t("Password")}
+            aria-label={passwordLabel}
+            placeholder={passwordLabel}
             autoFocus
             required
             autoComplete="current-password"
             className="form-input"
             style={{ marginBottom: 12 }}
           />
-          <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--muted)", marginBottom: 14 }}>
-            <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-            {t("Remember me for 30 days")}
-          </label>
+          {mustChange ? (
+            <>
+              <input
+                name="new-password"
+                type="password"
+                aria-label={t("New password")}
+                placeholder={t("New password")}
+                autoComplete="new-password"
+                required
+                className="form-input"
+                style={{ marginBottom: 12 }}
+              />
+              <input
+                name="confirm-password"
+                type="password"
+                aria-label={t("Confirm new password")}
+                placeholder={t("Confirm new password")}
+                autoComplete="new-password"
+                required
+                className="form-input"
+                style={{ marginBottom: 12 }}
+              />
+              {changeError && <p role="alert" style={{ color: "var(--red)" }}>{changeError}</p>}
+            </>
+          ) : (
+            <label style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--muted)", marginBottom: 14 }}>
+              <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+              {t("Remember me for 30 days")}
+            </label>
+          )}
           <button type="submit" className="login-submit" disabled={busy || !pwd}>
-            {busy ? "…" : <><KeyRound size={15} /> {t("Sign in")}</>}
+            {busy ? "…" : <><KeyRound size={15} /> {t(mustChange ? "Change password" : "Sign in")}</>}
           </button>
         </form>
         <div style={{ marginTop: 14, display: "flex", justifyContent: "center" }}>

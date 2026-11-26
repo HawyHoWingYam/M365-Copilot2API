@@ -162,19 +162,22 @@ export function UsagePage({ push }: { push: Push }) {
         <div className="table-wrap">
           <table className="table">
             <thead>
-              <tr><th>{t("Time")}</th><th>{t("Key")}</th><th>{t("Model")}</th><th>{t("Endpoint")}</th><th>{t("Tokens")}</th><th>{t("Latency")}</th></tr>
+              <tr><th>{t("Time")}</th><th>{t("Key")}</th><th>{t("Model")}</th><th>{t("Upstream tone")}</th><th>{t("Upstream model")}</th><th>{t("Verification")}</th><th>{t("Endpoint")}</th><th>{t("Tokens")}</th><th>{t("Latency")}</th></tr>
             </thead>
             <tbody>
               {loading ? (
-                <tr><td colSpan={6} className="empty">{t("Loading")}</td></tr>
+                <tr><td colSpan={9} className="empty">{t("Loading")}</td></tr>
               ) : logs.length === 0 ? (
-                <tr><td colSpan={6} className="empty">{t("No data")}</td></tr>
+                <tr><td colSpan={9} className="empty">{t("No data")}</td></tr>
               ) : (
                 logs.map((l, i) => (
                   <tr key={i}>
                     <td style={{ color: "var(--muted)", fontSize: 12 }}>{l.time ? new Date(l.time).toLocaleString() : "-"}</td>
                     <td>{l.api_key_prefix ?? "-"}</td>
                     <td>{l.model ?? "-"}</td>
+                    <td>{l.upstream_tone ?? "-"}</td>
+                    <td>{l.upstream_model ?? "-"}</td>
+                    <td>{l.model_verification ? t(l.model_verification) : "-"}</td>
                     <td>{String(l.endpoint ?? "-").replace(/^\/v1\//, "")}</td>
                     <td style={{ fontSize: 12 }}>
                       {l.input_tokens ?? 0} / {l.output_tokens ?? 0} / {l.cache_tokens ?? 0}

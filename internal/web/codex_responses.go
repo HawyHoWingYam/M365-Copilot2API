@@ -11,8 +11,15 @@ import (
 
 // writeResponsesResult projects an internal OpenAI-style result into the
 // Responses events and completion shape consumed by Codex.
-func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src map[string]any) {
-	id := firstNonEmpty(fmt.Sprint(src["m365_response_id"]), "resp_"+uuid.NewString())
+func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src map[string]any, registries ...*responseToolRegistry) {
+	id, _ := src["m365_response_id"].(string)
+	if id == "" {
+		id = "resp_" + uuid.NewString()
+	}
+	var registry *responseToolRegistry
+	if len(registries) > 0 {
+		registry = registries[0]
+	}
 	msg, _ := openAIChoice(src)
 	sanitizePublicAssistantMessage(msg, model)
 	var output []any
@@ -20,11 +27,16 @@ func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src 
 		for _, raw := range calls {
 			tc, _ := raw.(map[string]any)
 			fn, _ := tc["function"].(map[string]any)
-			if tc["type"] == "custom" {
-				output = append(output, map[string]any{"type": "custom_tool_call", "id": "ctc_" + uuid.NewString(), "call_id": tc["id"], "name": fn["name"], "input": customToolInput(fn["arguments"]), "status": "completed"})
-				continue
+			id, _ := tc["id"].(string)
+			name, _ := fn["name"].(string)
+			typ, _ := tc["type"].(string)
+			arguments, _ := fn["arguments"].(string)
+			item, err := registry.outputItem(id, "", name, typ, arguments, "completed")
+			if err != nil {
+				writeResponsesError(w, http.StatusBadGateway, "invalid_tool_call", err.Error())
+				return
 			}
-			output = append(output, map[string]any{"type": "function_call", "id": "fc_" + uuid.NewString(), "call_id": tc["id"], "name": fn["name"], "arguments": fn["arguments"], "status": "completed"})
+			output = append(output, item)
 		}
 	} else {
 		text, _ := msg["content"].(string)
@@ -41,7 +53,13 @@ func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src 
 	if usageSource == "" {
 		usageSource = usageSourceHeuristic
 	}
-	resp := map[string]any{"id": id, "object": "response", "created_at": time.Now().Unix(), "status": "completed", "model": model, "output": output, "usage": usage, "m365": localUsageMetadata(usageSource)}
+	m365 := localUsageMetadata(usageSource)
+	if upstreamM365, ok := src["m365"].(map[string]any); ok {
+		if route, ok := upstreamM365["model_route"]; ok {
+			m365["model_route"] = route
+		}
+	}
+	resp := map[string]any{"id": id, "object": "response", "created_at": time.Now().Unix(), "status": "completed", "model": model, "output": output, "usage": usage, "m365": m365}
 	if !stream {
 		jsonOut(w, resp)
 		return

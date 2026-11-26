@@ -32,9 +32,26 @@ func TestSettingsPersistAndValidate(t *testing.T) {
 	if _, err := os.Stat(s.path); err != nil {
 		t.Fatal(err)
 	}
+	if got := s.toolPlanningModeSource(); got != "persisted" {
+		t.Fatalf("planning mode source=%q, want persisted", got)
+	}
 	v.MaxToolCallsPerTurn = 0
 	if err := s.save(v); err == nil {
 		t.Fatal("expected validation error")
+	}
+}
+
+func TestToolPlanningModeValidation(t *testing.T) {
+	v := defaultRuntimeSettings()
+	for _, mode := range []string{"native", "router"} {
+		v.ToolPlanningMode = mode
+		if err := validateSettings(v); err != nil {
+			t.Fatalf("accepted mode %q: %v", mode, err)
+		}
+	}
+	v.ToolPlanningMode = "typo"
+	if err := validateSettings(v); err == nil {
+		t.Fatal("accepted unknown tool planning mode")
 	}
 }
 

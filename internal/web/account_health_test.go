@@ -353,7 +353,7 @@ func TestNextHealthyAccount(t *testing.T) {
 	s := &Server{tokens: store, accountPool: newAccountHealth()}
 
 	s.accountPool.MarkFailure("u-2", &UpstreamHTTPError{Status: 429}, 10*time.Minute)
-	acc, err := s.nextHealthyAccount("u-1")
+	acc, err := s.nextHealthyAccount("u-1", nil)
 	if err != nil {
 		t.Fatalf("nextHealthyAccount: %v", err)
 	}
@@ -367,7 +367,7 @@ func TestNextHealthyAccount(t *testing.T) {
 	for _, id := range []string{"u-1", "u-2", "u-3"} {
 		s.accountPool.MarkFailure(id, &UpstreamHTTPError{Status: 429}, 10*time.Minute)
 	}
-	if _, err := s.nextHealthyAccount(""); err == nil {
+	if _, err := s.nextHealthyAccount("", nil); err == nil {
 		t.Fatal("nextHealthyAccount must fail when no healthy account remains")
 	}
 }

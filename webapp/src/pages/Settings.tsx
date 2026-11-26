@@ -33,6 +33,7 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
   const [v, setV] = useState<Record<string, any>>({});
   const [mappings, setMappings] = useState<Mapping[]>([]);
   const [tones, setTones] = useState<string[]>([]);
+  const [syncingTones, setSyncingTones] = useState(false);
   const [autoStart, setAutoStart] = useState(false);
   const [autoStartSupported, setAutoStartSupported] = useState(true);
   const [newModel, setNewModel] = useState<Mapping>({ publicModel: "", upstreamTone: "", displayName: "", defaultReasoningLevel: "medium" });
@@ -55,6 +56,22 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
   useEffect(() => {
     load();
   }, []);
+
+  const syncTones = async () => {
+    setSyncingTones(true);
+    try {
+      const result = await api("/api/admin/models/sync", { method: "POST" });
+      setTones(result.upstream_tones ?? []);
+      const summary = [`${t("Upstream tones synced")} (${result.published_models ?? 0})`];
+      if (result.skipped_conflicts) summary.push(`${t("ID conflicts skipped")} (${result.skipped_conflicts})`);
+      if (result.failed_accounts) summary.push(`${t("Accounts pending sync")} (${result.failed_accounts})`);
+      push(summary.join(" · "), summary.length > 1 ? "info" : "success");
+    } catch (e: any) {
+      push(String(e?.message ?? e), "error");
+    } finally {
+      setSyncingTones(false);
+    }
+  };
 
   const num = (id: string): number | undefined => {
     const el = document.getElementById(id) as HTMLInputElement | null;
@@ -97,6 +114,10 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
     }
     if (!/^[A-Za-z0-9._-]{1,128}$/.test(id)) {
       push(t("Invalid model id"), "error");
+      return;
+    }
+    if (!tones.includes(newModel.upstreamTone)) {
+      push(t("Select an upstream tone"), "error");
       return;
     }
     if (mappings.some((m) => m.publicModel.toLowerCase() === id.toLowerCase())) {
@@ -177,7 +198,13 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
 
       {/* Model mappings */}
       <div className="card">
-        <div className="card-head"><span>{t("Model mappings")}</span></div>
+        <div className="card-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <span>{t("Model mappings")}</span>
+          <button type="button" className="btn btn-sm" disabled={syncingTones || tones.length === 0} onClick={syncTones}>
+            {t(syncingTones ? "Syncing tones…" : "Sync tones")}
+          </button>
+        </div>
+        <div className="card-body form-hint">{t("Sync fetches the model selector visible to each enabled signed-in Copilot account and publishes available model IDs automatically.")}</div>
         <div className="table-wrap">
           <table className="table">
             <thead>
@@ -208,8 +235,9 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
             <input className="form-input" style={{ minHeight: 32, padding: "5px 9px", fontSize: 12 }} value={newModel.publicModel} onChange={(e) => setNewModel({ ...newModel, publicModel: e.target.value })} placeholder="gpt-5.7-chat" />
           </div>
           <div className="form-group" style={{ margin: 0, width: 190 }}>
-            <label className="form-label">{t("Upstream tone")}</label>
-            <select className="form-input" style={{ minHeight: 32, padding: "5px 9px", fontSize: 12 }} value={newModel.upstreamTone} onChange={(e) => setNewModel({ ...newModel, upstreamTone: e.target.value })}>
+            <label className="form-label" htmlFor="fUpstreamTone">{t("Upstream tone")}</label>
+            <select id="fUpstreamTone" className="form-input" style={{ minHeight: 32, padding: "5px 9px", fontSize: 12 }} value={tones.includes(newModel.upstreamTone) ? newModel.upstreamTone : ""} onChange={(e) => setNewModel({ ...newModel, upstreamTone: e.target.value })}>
+              <option value="" disabled>{t("Select an upstream tone")}</option>
               {tones.map((s) => (<option key={s} value={s}>{s}</option>))}
             </select>
           </div>

@@ -16,10 +16,15 @@ import (
 )
 
 type modelMapping struct {
-	PublicModel           string `json:"publicModel"`
-	UpstreamTone          string `json:"upstreamTone"`
-	DisplayName           string `json:"displayName"`
-	DefaultReasoningLevel string `json:"defaultReasoningLevel"`
+	PublicModel           string   `json:"publicModel"`
+	UpstreamTone          string   `json:"upstreamTone"`
+	DisplayName           string   `json:"displayName"`
+	DefaultReasoningLevel string   `json:"defaultReasoningLevel"`
+	AccountIDs            []string `json:"accountIds,omitempty"`
+	AccountScoped         bool     `json:"accountScoped,omitempty"`
+	AutoDiscovered        bool     `json:"autoDiscovered,omitempty"`
+	UsesCredits           bool     `json:"usesCredits,omitempty"`
+	ServiceMeterName      string   `json:"serviceMeterName,omitempty"`
 }
 
 var defaultModelMappings = []modelMapping{}
@@ -32,6 +37,7 @@ var configurableCodexModels = []string{
 	"gpt-5.4-mini",
 	"gpt-5.5",
 	"gpt-5.6-reasoning",
+	"gpt-6.1-sol",
 	"flux-3",
 	"flux-4",
 	"codex-auto-review",
@@ -77,9 +83,12 @@ type runtimeSettings struct {
 }
 
 type settingsStore struct {
-	mu   sync.RWMutex
-	path string
-	v    runtimeSettings
+	mu             sync.RWMutex
+	toneSyncMu     sync.Mutex
+	selectorLoaded bool
+	selector       modelSelectorSnapshot
+	path           string
+	v              runtimeSettings
 }
 
 func envInt(name string, fallback int) int {
@@ -131,7 +140,7 @@ var openSettingsStore = sync.OnceValue(func() *settingsStore {
 	if b, e := os.ReadFile(s.path); e == nil {
 		_ = json.Unmarshal(b, &s.v)
 	}
-	if e := validateSettings(s.v); e != nil {
+	if e := validateSettings(s.v, s.upstreamTones()...); e != nil {
 		log.Printf("[settings] invalid persisted settings: %v", e)
 	}
 	return s
@@ -146,7 +155,7 @@ func firstNonEmptySetting(values ...string) string {
 	return ""
 }
 
-func validateSettings(v runtimeSettings) error {
+func validateSettings(v runtimeSettings, additionalTones ...string) error {
 	if v.MaxToolCallsPerTurn < 1 || v.MaxToolCallsPerTurn > 64 {
 		return fmt.Errorf("每轮工具调用数必须为 1-64")
 	}
@@ -171,6 +180,9 @@ func validateSettings(v runtimeSettings) error {
 	if v.LogLevel != "silent" && v.LogLevel != "error" && v.LogLevel != "warn" && v.LogLevel != "info" && v.LogLevel != "debug" {
 		return fmt.Errorf("日志等级必须为 silent、error、warn、info 或 debug")
 	}
+	if v.ToolPlanningMode != "native" && v.ToolPlanningMode != "router" {
+		return fmt.Errorf("toolPlanningMode must be native or router")
+	}
 	if err := outbound.ValidateProxyURL(v.OutboundProxy); err != nil {
 		return err
 	}
@@ -190,7 +202,7 @@ func validateSettings(v runtimeSettings) error {
 			return fmt.Errorf("公开模型 ID %q 重复", model)
 		}
 		seen[key] = struct{}{}
-		if !validUpstreamTone(strings.TrimSpace(mapping.UpstreamTone)) {
+		if !validUpstreamTone(strings.TrimSpace(mapping.UpstreamTone), additionalTones...) {
 			return fmt.Errorf("上游 tone %q 不受支持", mapping.UpstreamTone)
 		}
 		if strings.TrimSpace(mapping.DisplayName) == "" {
@@ -226,8 +238,29 @@ func validateSettings(v runtimeSettings) error {
 	return nil
 }
 func (s *settingsStore) get() runtimeSettings { s.mu.RLock(); defer s.mu.RUnlock(); return s.v }
+
+// toolPlanningModeSource reports which layer currently explains the effective
+// value. Persisted settings intentionally win over the environment after the
+// settings file has been created; exposing that fact avoids a common
+// diagnostic mistake where changing M365_TOOL_PLANNING_MODE appears to have no
+// effect.
+func (s *settingsStore) toolPlanningModeSource() string {
+	if b, err := os.ReadFile(s.path); err == nil {
+		var persisted map[string]any
+		if json.Unmarshal(b, &persisted) == nil {
+			if _, ok := persisted["toolPlanningMode"]; ok {
+				return "persisted"
+			}
+		}
+	}
+	if strings.TrimSpace(os.Getenv("M365_TOOL_PLANNING_MODE")) != "" {
+		return "environment"
+	}
+	return "default"
+}
+
 func (s *settingsStore) save(v runtimeSettings) error {
-	if e := validateSettings(v); e != nil {
+	if e := validateSettings(v, s.upstreamTones()...); e != nil {
 		return e
 	}
 	b, _ := json.MarshalIndent(v, "", "  ")
@@ -245,7 +278,7 @@ func (s *settingsStore) save(v runtimeSettings) error {
 func (s *Server) adminSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		jsonOut(w, map[string]any{"settings": s.settings.get(), "codexModels": configurableCodexModels, "upstreamTones": knownUpstreamTones(), "autoStartSupported": autoStartSupported(), "autoStart": autoStartEnabled(), "restartRequiredFields": []string{"listenAddress", "configPath", "tokenCachePath", "sessionCachePath", "outboundProxy", "proxyPool", "clientId", "authority", "redirectUri", "scope", "debugLogPath"}})
+		jsonOut(w, map[string]any{"settings": s.settings.get(), "toolPlanningModeEffective": s.settings.get().ToolPlanningMode, "toolPlanningModeSource": s.settings.toolPlanningModeSource(), "codexModels": configurableCodexModels, "upstreamTones": s.settings.upstreamTones(), "autoStartSupported": autoStartSupported(), "autoStart": autoStartEnabled(), "restartRequiredFields": []string{"listenAddress", "configPath", "tokenCachePath", "sessionCachePath", "outboundProxy", "proxyPool", "clientId", "authority", "redirectUri", "scope", "debugLogPath"}})
 	case http.MethodPut:
 		// 前端可能只修改一个字段（如监听地址），其余字段以零值提交。
 		// 逐字段合并到当前设置再校验，避免"改一个字段弄丢其他配置"。

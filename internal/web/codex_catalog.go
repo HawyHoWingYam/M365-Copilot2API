@@ -4,16 +4,10 @@ package web
 
 import (
 	"fmt"
-	"io"
-	"log"
-	"net/http"
 	"os"
-	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 )
 
 type modelLimits struct{ ContextWindow, MaxInputTokens, MaxOutputTokens int }
@@ -60,6 +54,8 @@ func codexModelMessages() map[string]any {
 	}
 }
 
+const gpt61SolTone = "Gpt_61_Sol_Reasoning"
+
 var gatewayModels = []modelSpec{
 	{ID: "gpt-5.2", Owner: "microsoft-365", Tools: true},
 	{ID: "gpt-5.2-reasoning", Owner: "microsoft-365", Tools: true},
@@ -69,6 +65,7 @@ var gatewayModels = []modelSpec{
 	{ID: "gpt-5.5", Owner: "microsoft-365", Tools: true},
 	{ID: "gpt-5.5-reasoning", Owner: "microsoft-365", Tools: true},
 	{ID: "gpt-5.6-reasoning", Owner: "microsoft-365", Tools: true},
+	{ID: "gpt-6.1-sol", Owner: "microsoft-365", DisplayName: "GPT-6.1 Sol", Tools: true},
 	{ID: "flux-3", Owner: "microsoft-365", DisplayName: "Flux 3", Image: true},
 	{ID: "flux-4", Owner: "microsoft-365", DisplayName: "Flux 4", Image: true},
 	{ID: "claude-sonnet", Owner: "anthropic-via-microsoft-365", Tools: true},
@@ -78,8 +75,19 @@ var gatewayModels = []modelSpec{
 // isImageModel reports whether a public model id routes to the image
 // generation pipeline (/v1/images) instead of chat completions.
 func isImageModel(model string) bool {
+	return isImageModelWithMappings(model, currentSettings().ModelMappings)
+}
+
+func (s *Server) isImageModel(model string) bool {
+	if s == nil || s.settings == nil {
+		return isImageModel(model)
+	}
+	return isImageModelWithMappings(model, s.settings.get().ModelMappings)
+}
+
+func isImageModelWithMappings(model string, mappings []modelMapping) bool {
 	id := strings.ToLower(strings.TrimSpace(model))
-	for _, m := range configuredModelSpecs(currentSettings().ModelMappings) {
+	for _, m := range configuredModelSpecs(mappings) {
 		if strings.ToLower(m.ID) == id {
 			return m.Image
 		}
@@ -91,17 +99,21 @@ func isImageModel(model string) bool {
 // configured public model id (or a supported alias). Unknown ids are still
 // accepted for compatibility unless M365_STRICT_MODEL is enabled (issue #79).
 func isKnownPublicModel(model string) bool {
+	return knownConfiguredModel(model, currentSettings().ModelMappings)
+}
+
+func knownConfiguredModel(model string, mappings []modelMapping) bool {
 	id := strings.ToLower(strings.TrimSpace(model))
 	if id == "" {
 		return true
 	}
-	for _, m := range configuredModelSpecs(currentSettings().ModelMappings) {
+	for _, m := range configuredModelSpecs(mappings) {
 		if strings.ToLower(m.ID) == id {
 			return true
 		}
 	}
 	switch id {
-	case "claude", "gpt-5.4-quick", "gpt-5.3-think-deeper":
+	case "claude", "gpt-5.4-quick", "gpt-5.3-think-deeper", "gpt_61_sol_reasoning":
 		return true
 	}
 	return false
@@ -115,13 +127,8 @@ func strictModelMode() bool {
 	return false
 }
 
-func validUpstreamTone(tone string) bool {
-	for _, known := range liveUpstreamTones() {
-		if tone == known {
-			return true
-		}
-	}
-	return false
+func validUpstreamTone(tone string, additionalTones ...string) bool {
+	return slices.Contains(knownUpstreamTones(), tone) || slices.Contains(additionalTones, tone)
 }
 
 func knownUpstreamTones() []string {
@@ -130,77 +137,9 @@ func knownUpstreamTones() []string {
 		"Gpt_5_3_Chat", "Gpt_5_3_Reasoning",
 		"Gpt_5_4_Chat", "Gpt_5_4_Reasoning",
 		"Gpt_5_5_Chat", "Gpt_5_5_Reasoning",
-		"Gpt_5_6_Reasoning",
+		"Gpt_5_6_Reasoning", gpt61SolTone,
 		"Claude_Sonnet", "Claude_Sonnet_Reasoning",
 	}
-}
-
-var (
-	dynamicTones []string
-	dynamicMu    sync.RWMutex
-	dynamicAt    time.Time
-)
-
-func liveUpstreamTones() []string {
-	dynamicMu.RLock()
-	if dynamicAt.IsZero() || time.Since(dynamicAt) > 24*time.Hour {
-		dynamicMu.RUnlock()
-		go syncUpstreamTones()
-		dynamicMu.RLock()
-	}
-	t := dynamicTones
-	dynamicMu.RUnlock()
-	if len(t) > 0 {
-		return t
-	}
-	return knownUpstreamTones()
-}
-
-func syncUpstreamTones() {
-	tones := fetchUpstreamTones()
-	if len(tones) == 0 {
-		return
-	}
-	dynamicMu.Lock()
-	dynamicTones = tones
-	dynamicAt = time.Now()
-	dynamicMu.Unlock()
-	log.Printf("synced %d upstream tones from CDN bundle", len(tones))
-}
-
-func fetchUpstreamTones() []string {
-	client := &http.Client{Timeout: 30 * time.Second}
-	pageURL := "https://m365.cloud.microsoft/"
-	resp, err := client.Get(pageURL)
-	if err != nil {
-		return nil
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	resp.Body.Close()
-	re := regexp.MustCompile(`main\.[a-f0-9]{8}\.js`)
-	m := re.FindString(string(body))
-	if m == "" {
-		return nil
-	}
-	bundleURL := "https://res.public.onecdn.static.microsoft/midgard/versionless-v2/" + m
-	resp2, err := client.Get(bundleURL)
-	if err != nil {
-		return nil
-	}
-	bundle, _ := io.ReadAll(io.LimitReader(resp2.Body, 4<<20))
-	resp2.Body.Close()
-	toneRe := regexp.MustCompile(`(?:Gpt_[0-9]_[0-9]_[A-Za-z_]+|Claude_[A-Za-z0-9_]+|Magic)`)
-	matches := toneRe.FindAllString(string(bundle), -1)
-	seen := map[string]bool{}
-	for _, t := range matches {
-		seen[t] = true
-	}
-	result := make([]string, 0, len(seen))
-	for t := range seen {
-		result = append(result, t)
-	}
-	sort.Strings(result)
-	return result
 }
 
 func configuredModelMapping(model string, mappings []modelMapping) (modelMapping, bool) {
@@ -251,7 +190,10 @@ func positiveEnvInt(name string, fallback int) int {
 	return fallback
 }
 func configuredModelLimits() modelLimits {
-	cfg := currentSettings()
+	return modelLimitsForSettings(currentSettings())
+}
+
+func modelLimitsForSettings(cfg runtimeSettings) modelLimits {
 	contextWindow := cfg.ContextWindow
 	maxOutput := cfg.MaxOutputTokens
 	if maxOutput >= contextWindow {
@@ -274,16 +216,23 @@ func normalizeReasoningEffort(e string) (string, error) {
 	return "", fmt.Errorf("unsupported reasoning effort %q; use none, minimal, low, medium, high, or xhigh", e)
 }
 func reasoningTone(model, effort string) (string, error) {
+	return configuredReasoningTone(model, effort, currentSettings().ModelMappings)
+}
+
+func configuredReasoningTone(model, effort string, mappings []modelMapping) (string, error) {
 	e, err := normalizeReasoningEffort(effort)
 	if err != nil {
 		return "", err
 	}
-	if tone, ok := configuredModelTone(model, currentSettings().ModelMappings); ok {
+	if tone, ok := configuredModelTone(model, mappings); ok {
 		return tone, nil
 	}
 	base := modelTone(model)
+	if strictModelMode() && strings.EqualFold(base, "magic") {
+		return "", fmt.Errorf("model %q has no configured upstream route", model)
+	}
 	// Explicit reasoning aliases are never silently downgraded by a generic client default.
-	if strings.Contains(strings.ToLower(model), "reasoning") {
+	if base == gpt61SolTone || strings.Contains(strings.ToLower(model), "reasoning") {
 		return base, nil
 	}
 	if e == "" || e == "none" || e == "minimal" || e == "low" {
@@ -307,10 +256,45 @@ func reasoningTone(model, effort string) (string, error) {
 	}
 }
 func modelCatalog() []map[string]any {
-	l := configuredModelLimits()
-	models := configuredModelSpecs(currentSettings().ModelMappings)
+	return (*Server)(nil).modelCatalog()
+}
+
+func (s *Server) modelCatalog() []map[string]any {
+	cfg := currentSettings()
+	if s != nil && s.settings != nil {
+		cfg = s.settings.get()
+	}
+	l := modelLimitsForSettings(cfg)
+	models := configuredModelSpecs(cfg.ModelMappings)
+	automatic := s.discoveredRoutes(cfg.ModelMappings)
+	ids := make([]string, 0, len(automatic))
+	for id, route := range automatic {
+		if len(route.Accounts) > 0 && !knownConfiguredModel(id, cfg.ModelMappings) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		models = append(models, modelSpec{ID: id, Owner: "microsoft-365", DisplayName: automatic[id].Title, Tools: true})
+	}
 	out := make([]map[string]any, 0, len(models))
 	for _, m := range models {
+		if mapping, ok := configuredModelMapping(m.ID, cfg.ModelMappings); ok && mapping.AutoDiscovered {
+			if route, found := automatic[strings.ToLower(m.ID)]; !found || len(route.Accounts) == 0 {
+				continue
+			}
+		}
+		if route, ok := automatic[m.ID]; ok && len(route.Accounts) == 0 {
+			continue
+		}
+		if isBuiltinPublicModel(m.ID) {
+			if mapping, ok := configuredModelMapping(m.ID, cfg.ModelMappings); !ok || mapping.AutoDiscovered {
+				_, scope, err := s.requestModelRoute(m.ID, "medium")
+				if err == errModelAccountUnavailable || (err == nil && scope != nil && len(scope) == 0) {
+					continue
+				}
+			}
+		}
 		// Keep capability fields both at the top level and under capabilities:
 		// different OpenAI-compatible clients inspect different locations.
 		// Image models expose image output only and no chat/tools/reasoning.
@@ -331,19 +315,35 @@ func modelCatalog() []map[string]any {
 			"reasoning_efforts": advertisedReasoningEfforts, "supported_reasoning_levels": advertisedReasoningEfforts,
 			"reasoning_mode": "gateway_tone_routing", "supports_tools": tools, "tool_calls": tools,
 			"function_calling": tools, "supports_function_calling": tools, "supports_vision": true,
-			"vision": true, "modalities": modalities, "input_modalities": modalities,
+			"vision": true, "modalities": map[string]any{"input": modalities, "output": outputModalities}, "input_modalities": modalities,
 			"output_modalities": outputModalities, "supported_features": features,
 		}
 		displayName := m.DisplayName
 		if displayName == "" {
 			displayName = m.ID
 		}
+		meta := map[string]any{"route_status": "configured", "identity_verification": "per_response"}
+		if route, ok := automatic[m.ID]; ok {
+			meta["account_count"] = len(route.Accounts)
+			meta["auto_discovered"] = true
+			meta["uses_credits"] = route.UsesCredits
+			if route.CreditStatus != "" {
+				meta["credit_status"] = route.CreditStatus
+			}
+			if route.ServiceMeterName != "" {
+				meta["service_meter_name"] = route.ServiceMeterName
+			}
+			if route.UsesCredits && !strings.Contains(strings.ToLower(displayName), "uses credits") {
+				displayName += " (Uses credits)"
+			}
+		}
 		defaultReasoningLevel := m.DefaultReasoningLevel
 		if defaultReasoningLevel == "" {
 			defaultReasoningLevel = "medium"
 		}
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"id": m.ID, "slug": m.ID, "display_name": displayName, "description": "Public model endpoint.",
+			"m365":              meta,
 			"base_instructions": gatewayCodexBaseInstructions, "model_messages": codexModelMessages(),
 			"default_reasoning_level": defaultReasoningLevel, "object": "model", "owned_by": "gateway",
 			"shell_type": "shell_command", "visibility": "list", "supported_in_api": true, "priority": 1,
@@ -360,9 +360,13 @@ func modelCatalog() []map[string]any {
 			"capabilities": caps, "supports_tools": tools, "tool_calls": tools,
 			"supported_reasoning_levels": advertisedReasoningEfforts,
 			"function_calling":           tools, "supports_function_calling": tools, "supports_vision": true,
-			"vision": true, "modalities": modalities, "input_modalities": modalities,
+			"vision": true, "modalities": map[string]any{"input": modalities, "output": outputModalities}, "input_modalities": modalities,
 			"output_modalities": outputModalities, "supported_features": features,
-		})
+		}
+		if !m.Image {
+			entry["supported_endpoints"] = []string{"/responses"}
+		}
+		out = append(out, entry)
 	}
 	return out
 }

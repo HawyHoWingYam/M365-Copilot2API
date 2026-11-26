@@ -14,12 +14,15 @@ func envTrue(name string) bool {
 	return false
 }
 
-func compatM365Metadata(res chathub.Result) map[string]any {
+func compatM365Metadata(res chathub.Result, route ...modelRouteInfo) map[string]any {
 	m := map[string]any{
 		"conversationId": res.ConversationID,
 		"sessionId":      res.SessionID,
 		"requestId":      res.RequestID,
 		"usage_source":   "unavailable_from_chathub",
+	}
+	if len(route) > 0 {
+		m["model_route"] = route[0].metadata()
 	}
 	if res.Throttling != nil {
 		m["throttling"] = res.Throttling

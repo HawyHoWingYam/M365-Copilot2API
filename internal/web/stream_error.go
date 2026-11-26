@@ -53,13 +53,16 @@ func streamErrorCode(err error) string {
 // sseUpstreamError writes the mid-stream failure frame followed by [DONE].
 // It is only safe to call once the SSE body has been committed; before that the
 // caller should return a real HTTP status instead.
-func sseUpstreamError(r *http.Request, flusher http.Flusher, err error) string {
+func sseUpstreamError(r *http.Request, flusher http.Flusher, err error, bound ...bool) string {
 	msg := upstreamError(err)
 	if IsRateLimited(err) {
 		msg = "upstream is rate limiting; try again shortly"
 	}
 	if errors.Is(err, chathub.ErrOffensiveContent) {
 		msg = "M365 content policy flagged this request as offensive"
+	}
+	if len(bound) > 0 && bound[0] {
+		msg = continuationErrorMessage(msg)
 	}
 	msg = sanitizePublicInternalText(msg)
 	return "data: " + mustJSON(map[string]any{

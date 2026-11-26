@@ -2,6 +2,8 @@ package web
 
 import (
 	"encoding/json"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -51,11 +53,25 @@ func TestResponsesParsesCodexAdditionalTools(t *testing.T) {
 	if err := json.Unmarshal(o.Tools[0].Function, &f); err != nil {
 		t.Fatalf("tool function: %v", err)
 	}
-	if f.Name != "exec" {
-		t.Fatalf("tool name=%q, want exec", f.Name)
+	w := httptest.NewRecorder()
+	writeResponsesResult(w, "m", false, map[string]any{"choices": []any{map[string]any{"message": map[string]any{"tool_calls": []any{map[string]any{"id": "call_exec", "type": "custom", "function": map[string]any{"name": f.Name, "arguments": `{"input":"pwd"}`}}}}}}}, o.responseTools)
+	var response struct {
+		Output []map[string]any `json:"output"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil || len(response.Output) != 1 {
+		t.Fatalf("missing custom call: %s", w.Body.String())
+	}
+	if call := response.Output[0]; call["name"] != "exec" || call["namespace"] != "functions" || call["type"] != "custom_tool_call" || call["input"] != "pwd" {
+		t.Fatalf("custom exec identity/input lost: %#v", call)
 	}
 	if len(o.Messages) == 0 || o.Messages[0].Role != "system" {
 		t.Fatalf("exec contract not injected: %#v", o.Messages)
+	}
+	instruction, _ := o.Messages[0].Content.(string)
+	for _, want := range []string{"Codex/OpenCode", "exit code 0 with empty stdout", "separate custom exec verification", "verification is pending"} {
+		if !strings.Contains(instruction, want) {
+			t.Fatalf("exec contract missing %q: %s", want, instruction)
+		}
 	}
 }
 

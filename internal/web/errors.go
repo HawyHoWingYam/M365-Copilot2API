@@ -14,6 +14,20 @@ import (
 
 var ErrOffensiveContent = errors.New("upstream content policy flagged as offensive")
 
+const conversationBindingRetainedNotice = "The original account and conversation/session binding is retained; no replacement conversation was created."
+
+func continuationErrorMessage(message string) string {
+	message = strings.TrimSpace(message)
+	if message != "" {
+		message += " "
+	}
+	return message + conversationBindingRetainedNotice + " Retry this same turn using the same client session after addressing the upstream error."
+}
+
+func markConversationBindingRetained(w http.ResponseWriter) {
+	w.Header().Set("X-M365-Conversation-Binding", "retained")
+}
+
 func logOAuthError(stage string, err error) {
 	var oauthErr *auth.OAuthError
 	if errors.As(err, &oauthErr) {
@@ -168,7 +182,24 @@ func applyM365Headers(w http.ResponseWriter, err error, accountID string) {
 }
 
 func writeUpstreamErrorWithAccount(w http.ResponseWriter, err error, accountID string) {
+	writeUpstreamErrorWithAccountMode(w, err, accountID, false)
+}
+
+func writeBoundConversationErrorWithAccount(w http.ResponseWriter, err error, accountID string) {
+	writeUpstreamErrorWithAccountMode(w, err, accountID, true)
+}
+
+func writeUpstreamErrorWithAccountMode(w http.ResponseWriter, err error, accountID string, bound bool) {
 	applyM365Headers(w, err, accountID)
+	if bound {
+		markConversationBindingRetained(w)
+	}
+	writeError := func(status int, typ, message string) {
+		if bound {
+			message = continuationErrorMessage(message)
+		}
+		writeOpenAIError(w, status, typ, message)
+	}
 	if retry := RetryAfterSeconds(err); retry > 0 {
 		w.Header().Set("Retry-After", fmt.Sprintf("%d", retry))
 	}
@@ -181,18 +212,18 @@ func writeUpstreamErrorWithAccount(w http.ResponseWriter, err error, accountID s
 			w.Header().Set("X-M365-Retry-After", w.Header().Get("Retry-After"))
 		}
 		if errors.Is(err, chathub.ErrImageLimit) {
-			writeOpenAIError(w, status, "image_limit_error", "image generation daily limit reached; try again tomorrow")
+			writeError(status, "image_limit_error", "image generation daily limit reached; try again tomorrow")
 			return
 		}
-		writeOpenAIError(w, status, "rate_limit_error", "upstream is rate limiting; try again shortly")
+		writeError(status, "rate_limit_error", "upstream is rate limiting; try again shortly")
 		return
 	}
 	if IsEmptyCompletion(err) {
-		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "upstream returned empty completion; the requested model may be unavailable for this tenant")
+		writeError(http.StatusBadGateway, "upstream_error", "upstream returned empty completion; the requested model may be unavailable for this tenant")
 		return
 	}
 	if errors.Is(err, chathub.ErrOffensiveContent) {
-		writeOpenAIError(w, http.StatusServiceUnavailable, "upstream_content_blocked", "M365 content policy blocked this request; try again or switch account")
+		writeError(http.StatusServiceUnavailable, "upstream_content_blocked", "M365 content policy blocked this request; try again or switch account")
 		return
 	}
 	// We only rewrite what we actually understand. For anything else, pass the
@@ -208,10 +239,10 @@ func writeUpstreamErrorWithAccount(w http.ResponseWriter, err error, accountID s
 		if msg == "" {
 			msg = httpErr.Error()
 		}
-		writeOpenAIError(w, httpErr.Status, code, msg)
+		writeError(httpErr.Status, code, msg)
 		return
 	}
-	writeOpenAIError(w, status, "upstream_error", upstreamError(err))
+	writeError(status, "upstream_error", upstreamError(err))
 }
 
 func IsRetryable(err error) bool {
