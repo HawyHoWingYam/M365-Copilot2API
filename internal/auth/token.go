@@ -63,14 +63,82 @@ func (t TokenSet) Valid() bool {
 	return t.AccessToken != "" && time.Now().Before(t.ExpiresAt.Add(-30*time.Second))
 }
 
+// AccessTokenIdentity contains only identity claims from an access token's
+// payload; callers must use it only for tokens returned by their trusted OAuth
+// token endpoint. This does not verify the JWT signature.
+type AccessTokenIdentity struct {
+	OID      string
+	TenantID string
+}
+
+// ValidateAccessTokenClaims checks an access token's audience, delegated scope,
+// and direct OID/TID claims without falling back to ID-token or profile fields.
+func ValidateAccessTokenClaims(token, audience, requiredScope string) (AccessTokenIdentity, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return AccessTokenIdentity{}, fmt.Errorf("invalid access token")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return AccessTokenIdentity{}, fmt.Errorf("invalid access token payload")
+	}
+	var claims struct {
+		Audience json.RawMessage `json:"aud"`
+		Scopes   string          `json:"scp"`
+		OID      string          `json:"oid"`
+		TenantID string          `json:"tid"`
+	}
+	if json.Unmarshal(payload, &claims) != nil {
+		return AccessTokenIdentity{}, fmt.Errorf("invalid access token payload")
+	}
+	var audiences []string
+	var singleAudience string
+	if json.Unmarshal(claims.Audience, &singleAudience) == nil {
+		audiences = []string{singleAudience}
+	} else if json.Unmarshal(claims.Audience, &audiences) != nil {
+		return AccessTokenIdentity{}, fmt.Errorf("invalid access token audience")
+	}
+	matchedAudience := false
+	for _, candidate := range audiences {
+		if candidate == audience {
+			matchedAudience = true
+			break
+		}
+	}
+	if !matchedAudience {
+		return AccessTokenIdentity{}, fmt.Errorf("access token audience mismatch")
+	}
+	matchedScope := false
+	for _, scope := range strings.Fields(claims.Scopes) {
+		if scope == requiredScope {
+			matchedScope = true
+			break
+		}
+	}
+	if !matchedScope {
+		return AccessTokenIdentity{}, fmt.Errorf("access token missing required delegated scope")
+	}
+	if strings.TrimSpace(claims.OID) == "" || strings.TrimSpace(claims.TenantID) == "" {
+		return AccessTokenIdentity{}, fmt.Errorf("access token missing OID or TID")
+	}
+	return AccessTokenIdentity{OID: claims.OID, TenantID: claims.TenantID}, nil
+}
+
 func ExchangeCode(code, verifier, redirect string) (TokenSet, error) {
+	return ExchangeCodeWithScope(code, verifier, redirect, ClientID(), Scope())
+}
+
+// ExchangeCodeWithScope redeems an authorization code for a specific public
+// client and delegated scope, such as the separately consented Work IQ
+// resource. It must not be used to mix the Work IQ client with ChatHub scopes.
+func ExchangeCodeWithScope(code, verifier, redirect, clientID, scope string) (TokenSet, error) {
 	form := url.Values{}
-	form.Set("client_id", ClientID())
+	form.Set("client_id", clientID)
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", code)
 	form.Set("redirect_uri", redirect)
 	form.Set("code_verifier", verifier)
-	form.Set("scope", Scope())
+	form.Set("scope", scope)
 	return requestToken(form)
 }
 

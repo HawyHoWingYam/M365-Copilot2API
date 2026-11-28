@@ -8,14 +8,20 @@ import (
 	"m365-copilot2api/internal/chathub"
 )
 
+type responsesText struct {
+	Format json.RawMessage `json:"format,omitempty"`
+}
+
 // responsesRequest is the OpenAI Responses API request subset supported by the gateway.
 type responsesRequest struct {
 	Model              string           `json:"model"`
 	AccountID          string           `json:"accountId,omitempty"`
 	Instructions       string           `json:"instructions,omitempty"`
 	Input              any              `json:"input"`
+	Text               *responsesText   `json:"text,omitempty"`
 	Tools              []map[string]any `json:"tools,omitempty"`
 	ToolChoice         any              `json:"tool_choice,omitempty"`
+	ResponseFormat     *responseFormat  `json:"response_format,omitempty"`
 	Stream             bool             `json:"stream,omitempty"`
 	User               string           `json:"user,omitempty"`
 	Reasoning          *reasoningConfig `json:"reasoning,omitempty"`
@@ -39,7 +45,7 @@ func (r responsesRequest) openAI() (oaiReq, error) {
 	if err != nil {
 		return oaiReq{}, err
 	}
-	o := oaiReq{Model: r.Model, AccountID: r.AccountID, Stream: r.Stream, ToolChoice: choice, User: r.User, Tools: tools, responseTools: registry}
+	o := oaiReq{Model: r.Model, AccountID: r.AccountID, Stream: r.Stream, ToolChoice: choice, ResponseFormat: r.ResponseFormat, User: r.User, Tools: tools, responseTools: registry}
 	// Forward request metadata so /v1/responses clients can use
 	// metadata.copilot_temp_session, and treat new_conversation as an explicit
 	// request to avoid reusing the cached conversation (issue #79).
@@ -203,10 +209,11 @@ type anthropicRequest struct {
 	Stream        bool               `json:"stream,omitempty"`
 	MaxTokens     int                `json:"max_tokens,omitempty"`
 	StopSequences []string           `json:"stop_sequences,omitempty"`
+	Metadata      *oaiMetadata       `json:"metadata,omitempty"`
 }
 
 func (r anthropicRequest) openAI() (oaiReq, error) {
-	o := oaiReq{Model: r.Model, Stream: r.Stream}
+	o := oaiReq{Model: r.Model, Stream: r.Stream, Metadata: r.Metadata}
 	if r.MaxTokens > 0 {
 		mt := r.MaxTokens
 		o.MaxCompletionTokens = &mt

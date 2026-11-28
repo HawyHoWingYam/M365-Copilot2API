@@ -119,6 +119,7 @@ func (p *pipeResponseWriter) Flush() {}
 // streamResponsesAdapter converts the internal OpenAI SSE incrementally instead
 // of buffering the entire completion in httptest.ResponseRecorder.
 func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, o oaiReq, model string, handlers ...http.HandlerFunc) {
+	// streamStartedAt := time.Now()
 	o.Stream = true
 	b, _ := json.Marshal(o)
 	r2 := r.Clone(r.Context())
@@ -166,6 +167,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 
 	var text strings.Builder
 	var routeMetadata map[string]any
+	var workIQMetadata map[string]any
 	messageID := "msg_" + uuid.NewString()
 	contentID := "txt_" + uuid.NewString()
 	textStarted := false
@@ -202,6 +204,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 			if route, ok := m365["model_route"].(map[string]any); ok {
 				routeMetadata = route
 			}
+			workIQMetadata = m365
 		}
 		choices, _ := chunk["choices"].([]any)
 		if len(choices) == 0 {
@@ -373,10 +376,34 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	if routeMetadata != nil {
 		m365["model_route"] = routeMetadata
 	}
+	if workIQMetadata != nil {
+		copyWorkIQResponseMetadata(m365, workIQMetadata)
+	}
 	resp := map[string]any{"id": id, "object": "response", "created_at": created, "status": "completed", "model": model, "output": output, "usage": estimate.Values, "m365": m365}
 	if err := emit("response.completed", map[string]any{"type": "response.completed", "response": resp}); err != nil {
 		s.discardUnsentResponse(r, id)
+		return
 	}
+	// Commented out: workIQMetadata previously matched every ChatHub stream's m365 object,
+	// causing duplicate /v1/responses usage records alongside openaiChat's bindConversation usage.
+	// Only external Work IQ REST responses (which bypass ChatHub/bindConversation) needed this.
+	// if workIQMetadata != nil && workIQMetadata["workiq"] != nil && s.usage != nil {
+	// 	route, _ := modelRouteFromOpenAIResult(map[string]any{"m365": workIQMetadata})
+	// 	s.usage.record(UsageRecord{
+	// 		Time:              time.Now(),
+	// 		APIKeyPrefix:      extractAPIKey(r),
+	// 		Model:             model,
+	// 		ModelVerification: route.Verification,
+	// 		UpstreamTone:      route.UpstreamTone,
+	// 		UpstreamModel:     route.UpstreamModel,
+	// 		Endpoint:          "/v1/responses",
+	// 		Stream:            true,
+	// 		InputTokens:       int64(estimate.Values["input_tokens"].(int)),
+	// 		OutputTokens:      int64(estimate.Values["output_tokens"].(int)),
+	// 		DurationMs:        time.Since(streamStartedAt).Milliseconds(),
+	// 		Status:            http.StatusOK,
+	// 	})
+	// }
 }
 
 func (s *Server) runOpenAIAdapter(r *http.Request, o oaiReq, handlers ...http.HandlerFunc) (map[string]any, []byte, int, error) {
@@ -422,6 +449,14 @@ func (s *Server) responsesWithChatHandler(w http.ResponseWriter, r *http.Request
 			return
 		}
 	}
+	// External Work IQ REST restriction commented out; native Sydney Work IQ supports text.format, tools, and attachments.
+	// if s.workIQRouteEnabled(body.Model) && body.Text != nil {
+	// 	format := strings.TrimSpace(string(body.Text.Format))
+	// 	if format != "" && format != "null" {
+	// 		writeResponsesError(w, http.StatusBadRequest, "invalid_request_error", "Work IQ REST grounding does not support text.format")
+	// 		return
+	// 	}
+	// }
 	o, err := body.openAI()
 	if err != nil {
 		writeResponsesError(w, 400, "invalid_request_error", err.Error())

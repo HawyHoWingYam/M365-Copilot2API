@@ -37,6 +37,7 @@ func TestApplyPublicIdentityPolicyPreservesPromptAndIsIdempotent(t *testing.T) {
 
 func TestPublicIdentityPolicyCanBeDisabledForRawUpstreamResponses(t *testing.T) {
 	t.Setenv("M365_PUBLIC_IDENTITY_POLICY", "false")
+	t.Setenv("M365_STRICT_MODEL", "")
 
 	if got, detected := publicIdentityAnswer([]oaiMsg{{Role: "user", Content: "你是什么模型？"}}, "gpt-5.6-sol"); detected || got != "" {
 		t.Fatalf("identity shortcut remained enabled: answer=%q detected=%t", got, detected)

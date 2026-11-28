@@ -178,9 +178,10 @@ func minInt(a, b int) int {
 }
 
 const (
-	rs          = "\x1e"
-	defaultTone = "Magic"
-	wsBase      = "wss://substrate.office.com/m365Copilot/Chathub"
+	rs              = "\x1e"
+	defaultTone     = "Magic"
+	wsBase          = "wss://substrate.office.com/m365Copilot/Chathub"
+	wsStreamHubBase = "wss://substrate.office.com/m365Copilot/StreamHub"
 	// maxAttachments bounds per-request remote downloads: each image is
 	// base64-encoded and held in memory alongside the multipart body.
 	maxAttachments   = 10
@@ -189,6 +190,9 @@ const (
 
 // Variants mirrored from the verified browser / Python probe.
 const variants = "EnableMcpServerWidgets,feature.EnableMcpServerWidgets,feature.EnableLuForChatCIQ,feature.enableChatCIQPlugin,EnableRequestPlugins,feature.EnableSensitivityLabels,EnableUnsupportedUrlDetector,feature.IsCustomEngineCopilotEnabled,feature.bizchatfluxv3,feature.enablechatpages,feature.enableCodeCanvas,feature.turnOnDARecommendation,feature.IsStreamingModeInChatRequestEnabled,IncludeSourceAttributionsConcise,SkipPublishEmptyMessage,feature.EnableDeduplicatingSourceAttributions,Enable3PActionProgressMessages,feature.enableClientWebRtc,feature.EnableMeetingRecapOfSeriesMeetingWithCiq,feature.EnableReferencesListCompleteSignal,feature.StorageMessageSplitDisabled,feature.cwcallowedos,feature.disabledisallowedmsgs,feature.enableCitationsForSynthesisData,feature.enableGenerateGraphicArtOptionsSet,cdximagen,feature.EnableUpdatedUXForConfirmationDialog,feature.EnableClientFileURLSupportForOfficeWebPaidCopilot,feature.EnableDesignEditorImageGrounding,feature.EnableDesignerEditor,feature.OfficeWebToHelix,feature.OfficeDesktopToHelix,feature.M365TeamsHubToHelix,feature.OwaHubToHelix,feature.MonarchHubToHelix,feature.Win32OutlookHubToHelix,feature.MacOutlookHubToHelix,Agt_bizchat_enableGpt5ForHelix,feature.EnableImageGenInsufficientTokensThrottled,feature.EnableImageGenSystemCapacityThrottled,feature.EnableConversationShareApis,feature.IsCitationsReferencesOutputEnabled,feature.enableDeltaStreamingForReferences,feature.enableIncludeReferencesInDeltaResponse,feature.enablereferencesforagents,feature.EnableMergingPureDeltas,feature.EnableRemoveStreamingMode,feature.EnableCodeInterpreterConversion,agt_module_attr_enableReferencesForCodeInterpreter,agt_module_enableCodeInterpreterHallucinatedUrlFilter,SingletonEnvOn,cdxenablefccinmainline,EnableComposeWidget,feature.EnableContentApiandDocTypeHtmlInRichAnswers,cdxgrounding_api_v2_rich_web_answers_reference_bottom_force,cdxenablerenderforisocomp,feature.EnableSkipRehydrationForSpeCIdImages,feature.EnablePersonalization,feature.EnableBase64DataInMessageAnnotations,feature.EnableSkipEmittingMessageOnFlush,feature.EnableRemoveEmptySourceAttributions,agt_researcheragent_enableMemoryRead"
+
+// Additional FluxV4 StreamHub (protocol 1.0) variants required for Work IQ (agent=work).
+const streamHubExtraVariants = "feature.EnableTurnStateResolver,feature.IsStoringUserMessageAtTurnBeginEnabled,feature.IsReconnectReplayEnabled,feature.enableFluxV4Auto,feature.enableFluxV4DeepWork,feature.TextBasedSubscription,feature.UseChatStream,feature.enablesubscribe,feature.ForcePubSubStream,feature.EnableAuthErrorMessage,feature.EnableCIQDesktopDisplay,feature.enableescapehatchfluxv4,feature.enablestreamhubstop,feature.EnablePubSub,feature.EnableFluxV4CopilotActivityNotifications,feature.enableFluxV4,feature.EnableHelixForWork,feature.UsePayloadIdentifiers,feature.enableNameGenerationEarlyMessage,feature.EnableDeltaStreamingForNewCitation,MetricsSummaryEnabled,feature.EnableMessageExtensionAnnotations,3S.ProcessMECardTitleForEntityAnotation,feature.IsOpenApiAnnotationsEnabled,feature.EnableConnectorAnnotations,feature.turnOnWorkTabRecommendation"
 
 type Account struct {
 	AccessToken string
@@ -231,6 +235,7 @@ type FeatureFlags struct {
 	DesignerImageGen4o   bool
 	CodeCanvas           bool
 	SydneyReconnect      bool
+	WorkIQ               bool
 }
 
 type ContextMessage struct {
@@ -388,6 +393,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	if req.Tone == "" {
 		req.Tone = defaultTone
 	}
+	if req.FeatureFlags.WorkIQ {
+		return c.chatStreamHub(ctx, acc, req, onDelta, onEvent)
+	}
 	firstTurn := req.Started
 	// A prewarmed socket has URL-bound random IDs, so it is not used for
 	// a continuation with explicit conversation/session IDs.
@@ -407,7 +415,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 	}
 	requestID := uuid.NewString()
-	wsURL, err := BuildWSURLWithOptions(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory)
+	wsURL, err := BuildWSURLWithProfile(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
 	if err != nil {
 		return Result{}, err
 	}
@@ -440,7 +448,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					conversationID := query.Get("ConversationId")
 					warmRequestID := query.Get("chatsessionid")
 					if sessionID != "" && conversationID != "" && warmRequestID != "" {
-						expectedURL, buildErr := BuildWSURLWithOptions(acc, sessionID, conversationID, warmRequestID, req.LicenseType, req.Scenario, req.DisableMemory)
+						expectedURL, buildErr := BuildWSURLWithProfile(acc, sessionID, conversationID, warmRequestID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
 						if buildErr == nil && websocketURLWithoutToken(expectedURL) == pooledURL {
 							// The WebSocket URL owns these IDs; report and send the same identity.
 							req.SessionID, req.ConversationID, requestID, wsURL = sessionID, conversationID, warmRequestID, pooledURL
@@ -463,7 +471,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 					warmReqID := uuid.NewString()
 					warmSID := uuid.NewString()
 					warmCID := uuid.NewString()
-					warmURL, _ := BuildWSURL(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario)
+					warmURL, _ := BuildWSURLWithProfile(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
 					c.Pool.Warm(warmCtx, acc, warmURL)
 				}()
 			}
@@ -471,11 +479,12 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	}
 	attachCh := make(chan error, 1)
 	if len(req.Attachments) > 0 {
-		go func() { attachCh <- c.uploadAttachments(ctx, acc, req.ConversationID, req.Attachments) }()
+		_, _, effScenario := ResolveWSProfile(req.LicenseType, req.Scenario, req.FeatureFlags.WorkIQ)
+		go func() { attachCh <- c.uploadAttachments(ctx, acc, req.ConversationID, effScenario, req.Attachments) }()
 	}
 	if conn == nil {
 		var resp *http.Response
-		conn, resp, err = c.Dialer.DialContext(ctx, wsURL, c.HTTPHeader.Clone())
+		conn, resp, err = c.Dialer.DialContext(ctx, wsURL, dialHeadersForURL(c.HTTPHeader, wsURL))
 		if err != nil {
 			if resp != nil {
 				retryAfter := 0
@@ -1081,7 +1090,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						warmReqID := uuid.NewString()
 						warmSID := uuid.NewString()
 						warmCID := uuid.NewString()
-						warmURL, _ := BuildWSURL(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario)
+						warmURL, _ := BuildWSURLWithProfile(acc, warmSID, warmCID, warmReqID, req.LicenseType, req.Scenario, req.DisableMemory, req.FeatureFlags.WorkIQ)
 						c.Pool.Warm(warmCtx, acc, warmURL)
 					}()
 				}
@@ -1124,11 +1133,42 @@ func finalizeText(streamedText, final string, skipped int, emit func(string) err
 	return final, nil
 }
 
+// ResolveWSProfile computes the exact Sydney WebSocket agent, licenseType, and
+// scenario parameters verified against copilot.cloud.microsoft's SydneyClient.
+func ResolveWSProfile(licenseType, scenario string, workIQ bool) (agent, effLicense, effScenario string) {
+	effLicense = strings.TrimSpace(licenseType)
+	effScenario = strings.TrimSpace(scenario)
+	if workIQ {
+		agent = "work"
+		if effLicense == "" || strings.EqualFold(effLicense, "Starter") || strings.EqualFold(effLicense, "Free") {
+			effLicense = "Premium"
+		}
+		effScenario = "officeweb"
+		return agent, effLicense, effScenario
+	}
+	agent = "web"
+	if effLicense == "" {
+		effLicense = "Starter"
+	}
+	if effScenario == "" {
+		effScenario = "OfficeWebIncludedCopilot"
+	}
+	if effLicense == "Premium" && effScenario == "OfficeWebIncludedCopilot" {
+		effScenario = "OfficeWebPaidCopilot"
+	}
+	return agent, effLicense, effScenario
+}
+
 func BuildWSURL(acc Account, sessionID, conversationID, requestID, licenseType, scenario string) (string, error) {
 	return BuildWSURLWithOptions(acc, sessionID, conversationID, requestID, licenseType, scenario, false)
 }
 
 func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory bool) (string, error) {
+	return BuildWSURLWithProfile(acc, sessionID, conversationID, requestID, licenseType, scenario, disableMemory, false)
+}
+
+func BuildWSURLWithProfile(acc Account, sessionID, conversationID, requestID, licenseType, scenario string, disableMemory, workIQ bool) (string, error) {
+	agent, effLicense, effScenario := ResolveWSProfile(licenseType, scenario, workIQ)
 	q := url.Values{}
 	q.Set("chatsessionid", requestID)
 	q.Set("clientrequestid", requestID)
@@ -1136,22 +1176,20 @@ func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, li
 	q.Set("X-SessionId", sessionID)
 	q.Set("ConversationId", conversationID)
 	q.Set("access_token", acc.AccessToken)
-	q.Set("variants", variants)
+	base := wsBase
+	if workIQ {
+		base = wsStreamHubBase
+		q.Set("variants", variants+","+streamHubExtraVariants)
+	} else {
+		q.Set("variants", variants)
+	}
 	// source must keep quotes like the browser probe
 	q.Set("source", `"officeweb"`)
 	q.Set("product", "Office")
 	q.Set("agentHost", "Bizchat.FullScreen")
-	if licenseType != "" {
-		q.Set("licenseType", licenseType)
-	} else {
-		q.Set("licenseType", "Starter")
-	}
-	q.Set("agent", "web")
-	if scenario != "" {
-		q.Set("scenario", scenario)
-	} else {
-		q.Set("scenario", "OfficeWebIncludedCopilot")
-	}
+	q.Set("licenseType", effLicense)
+	q.Set("agent", agent)
+	q.Set("scenario", effScenario)
 	if disableMemory {
 		q.Set("disableMemory", "1")
 	}
@@ -1159,7 +1197,7 @@ func BuildWSURLWithOptions(acc Account, sessionID, conversationID, requestID, li
 
 	// url.Values encodes quotes; probe used safe='",' so keep quotes unescaped-ish.
 	// Gorilla/url will encode " to %22 which MS accepts.
-	u := fmt.Sprintf("%s/%s@%s?%s", wsBase, acc.OID, acc.TID, q.Encode())
+	u := fmt.Sprintf("%s/%s@%s?%s", base, acc.OID, acc.TID, q.Encode())
 	return u, nil
 }
 
@@ -1198,7 +1236,10 @@ func (c *Client) downloadClient() *http.Client {
 	}
 }
 
-func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversationID string, attachments []Attachment) error {
+func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversationID, scenario string, attachments []Attachment) error {
+	if strings.TrimSpace(scenario) == "" {
+		scenario = "OfficeWebIncludedCopilot"
+	}
 	imageCount := 0
 	for i := range attachments {
 		a := &attachments[i]
@@ -1275,8 +1316,12 @@ func (c *Client) uploadAttachments(ctx context.Context, acc Account, conversatio
 		// This feature gate is documented in the prior reverse-proxy research
 		// and mirrors the PyRIT request flow.
 		req.Header.Set("X-Variants", "feature.EnableImageSupportInUploadFile")
-		req.Header.Set("X-Scenario", "OfficeWebIncludedCopilot")
-		req.Header.Set("Referer", "https://m365.cloud.microsoft/")
+		req.Header.Set("X-Scenario", scenario)
+		if strings.EqualFold(scenario, "officeweb") {
+			req.Header.Set("Referer", "https://copilot.cloud.microsoft/")
+		} else {
+			req.Header.Set("Referer", "https://m365.cloud.microsoft/")
+		}
 		for k, vv := range c.HTTPHeader {
 			for _, v := range vv {
 				if k != "Origin" || v != "" {
@@ -1432,103 +1477,49 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 		}
 		break
 	}
-	optionsSets := []any{
-		"search_result_progress_messages_with_search_queries",
-		"update_textdoc_response_after_streaming",
-		"deepleo_networking_timeout_10minutes_canmore",
-		"cwc_flux_image",
-		"cwc_code_interpreter",
-		"cwc_code_interpreter_amsfix",
-		"cwcfluxgptv",
-		"flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch",
-		"gptvnorm2048",
-		"cwc_code_interpreter_citation_fix",
-		"code_interpreter_interactive_charts",
-		"cwc_code_interpreter_interactive_charts_inline_image",
-		"code_interpreter_matplotlib_patching",
-		"cwc_fileupload_odb",
-	}
-	if req.FeatureFlags.MemoryV2 {
-		optionsSets = append(optionsSets, "update_memory_plugin", "add_custom_instructions")
-	}
-	optionsSets = append(optionsSets,
-		"cwc_flux_v3",
-		"flux_v3_progress_messages",
-		"enable_batch_token_processing",
-		"enable_gg_gpt",
-		"flux_v3_references",
-		"flux_v3_references_entities",
-		"flux_v3_references_ci",
-		"add_filestore_filetype",
-		"cwc_code_interpreter_citation_sourceannotations",
-		"cdxcwc_code_interpreter_hallucinated_url_filter",
-		"flux_v3_image_gen_enable_dimensions",
-		"flux_v3_image_gen_enable_non_watermarked_storage",
-		"flux_v3_image_gen_enable_icon_dimensions",
-		"flux_v3_image_gen_enable_system_text_with_params",
-		"flux_v3_image_gen_enable_designer_dimensions_meta_prompting_in_system_prompts",
-		"flux_v3_image_gen_enable_story",
-		"rich_responses")
-	if req.FeatureFlags.DeepWork {
-		optionsSets = append(optionsSets, "enable_deep_work")
-	}
-	if req.FeatureFlags.ComputerUse {
-		optionsSets = append(optionsSets, "enable_computer_use")
-	}
-	if req.FeatureFlags.RealtimeVoice {
-		optionsSets = append(optionsSets, "enable_realtime_voice")
-	}
-	if req.FeatureFlags.SystemPromptOverride {
-		optionsSets = append(optionsSets, "enable_system_prompt_override")
-	}
-	if req.FeatureFlags.DesignerImageGen4o {
-		optionsSets = append(optionsSets, "enable_designer_image_gen_4o")
-	}
-	if req.FeatureFlags.CodeCanvas {
-		optionsSets = append(optionsSets, "feature.enableCodeCanvas")
-	}
-	if req.FeatureFlags.SydneyReconnect {
-		optionsSets = append(optionsSets, "enable_sydney_reconnect")
-	}
-	chat := map[string]any{
-		"arguments": []any{
-			map[string]any{
-				"source":              "officeweb",
-				"clientCorrelationId": requestID,
-				"sessionId":           req.SessionID,
-				"optionsSets":         optionsSets,
-				"options":             map[string]any{},
-				"allowedMessageTypes": []string{
-					"Chat", "Suggestion", "InternalSearchQuery", "Disengaged",
-					"InternalLoaderMessage", "Progress", "GeneratedCode",
-					"RenderCardRequest", "AdsQuery", "SemanticSerp",
-					"GenerateContentQuery", "GenerateGraphicArt", "SearchQuery",
-					"ConfirmationCard", "AuthError", "DeveloperLogs",
-					"TriggerPlugin", "HintInvocation", "MemoryUpdate",
-					"EndOfRequest", "TriggerConfirmation", "ResumeInvokeAction",
-					"ResumeUserInputRequest", "TriggerUserInputRequest",
-					"EscapeHatch", "TriggerPluginAuth", "ResumePluginAuth",
-					"SideBySide", "ReferencesListComplete", "SwitchRespondingEndpoint",
-				},
-				"sliceIds":         []any{},
-				"threadLevelGptId": map[string]any{},
-				// HAR evidence (report 01 F12): all 12 captured sessions send
-				// isStartOfSession=false even on the first turn; the WS URL
-				// already binds session/conversation identity.
-				"isStartOfSession": false,
-				"traceId":          requestID,
-				"clientInfo":       clientInfo,
-				"tone":             req.Tone,
-				"streamingMode":    "ConciseWithPadding",
-				"message":          message,
-
-				"plugins":                   clientPlugins(req.Tools, req.MCPServerURL, req.DisableWebSearch),
-				"extraExtensionParameters":  map[string]any{},
-				"isSbsSupported":            true,
-				"renderReferencesBehindEOS": true,
-				"disconnectBehavior":        "continue",
-			},
+	optionsSets := buildOptionsSets(req.FeatureFlags)
+	chatArg := map[string]any{
+		"source":              "officeweb",
+		"clientCorrelationId": requestID,
+		"sessionId":           req.SessionID,
+		"optionsSets":         optionsSets,
+		"options":             map[string]any{},
+		"allowedMessageTypes": []string{
+			"Chat", "Suggestion", "InternalSearchQuery", "Disengaged",
+			"InternalLoaderMessage", "Progress", "GeneratedCode",
+			"RenderCardRequest", "AdsQuery", "SemanticSerp",
+			"GenerateContentQuery", "GenerateGraphicArt", "SearchQuery",
+			"ConfirmationCard", "AuthError", "DeveloperLogs",
+			"TriggerPlugin", "HintInvocation", "MemoryUpdate",
+			"EndOfRequest", "TriggerConfirmation", "ResumeInvokeAction",
+			"ResumeUserInputRequest", "TriggerUserInputRequest",
+			"EscapeHatch", "TriggerPluginAuth", "ResumePluginAuth",
+			"SideBySide", "ReferencesListComplete", "SwitchRespondingEndpoint",
 		},
+		"sliceIds":         []any{},
+		"threadLevelGptId": map[string]any{},
+		// HAR evidence (report 01 F12): all 12 captured sessions send
+		// isStartOfSession=false even on the first turn; the WS URL
+		// already binds session/conversation identity.
+		"isStartOfSession": false,
+		"traceId":          requestID,
+		"clientInfo":       clientInfo,
+		"tone":             req.Tone,
+		"streamingMode":    "ConciseWithPadding",
+		"message":          message,
+
+		"plugins":                   clientPlugins(req.Tools, req.MCPServerURL, req.DisableWebSearch),
+		"extraExtensionParameters":  map[string]any{},
+		"isSbsSupported":            true,
+		"renderReferencesBehindEOS": true,
+		"disconnectBehavior":        "continue",
+	}
+	// Avalon (substrate.office.com) omits productThreadType (MOD 420272).
+	// if req.FeatureFlags.WorkIQ {
+	// 	chatArg["productThreadType"] = "Office"
+	// }
+	chat := map[string]any{
+		"arguments":    []any{chatArg},
 		"invocationId": "0",
 		"target":       "chat",
 		"type":         4,
@@ -1563,6 +1554,112 @@ func chatPayload(req Request, requestID string, firstTurn bool) string {
 	b1, _ := json.Marshal(chat)
 	b2, _ := json.Marshal(metrics)
 	return string(b1) + rs + string(b2) + rs
+}
+
+func buildOptionsSets(flags FeatureFlags) []any {
+	var optionsSets []any
+	if flags.WorkIQ {
+		optionsSets = []any{
+			"enterprise_flux_web",
+			"enterprise_flux_work",
+			"enable_request_response_interstitials",
+			"enterprise_flux_image",
+			"enterprise_toolbox_with_skdsstore",
+			"enterprise_toolbox_with_skdsstore_search_message_extensions",
+			"enable_ME_auth_interstitial",
+			"teams_action_message_extensions_enable",
+			"enable_confirmation_interstitial",
+			"enable_plugin_auth_interstitial",
+			"enable_response_action_processing",
+			"teams_search_me_annotation_card_json_enable",
+			"enterprise_flux_work_gptv",
+			"enterprise_flux_work_code_interpreter",
+			"at_mention_plugins_enable",
+			"enable_image_logging_gptv_compliant",
+			"imglogcwcgptv",
+			"evaluation_data_extension",
+			"code_interpreter_matplotlib_patching",
+			"code_interpreter_interactive_charts",
+			"cwc_code_interpreter_citation_fix",
+			"enterprise_code_interpreter_citation_fix",
+			"cwc_code_interpreter_interactive_charts_inline_image",
+			"enterprise_pagination_support",
+			"search_result_progress_messages_with_search_queries",
+			"update_textdoc_response_after_streaming",
+			"deepleo_networking_timeout_10minutes_canmore",
+			"enable_batch_token_processing",
+			"disable_cea_message_listener",
+			"enable_selective_url_redaction",
+			"agent_recommendations",
+			"rich_responses",
+			"gptvnorm2048",
+			"bizchat_enable_federated_connectors",
+			"enterprise_flux_smartname_early_message",
+		}
+		if flags.MemoryV2 {
+			optionsSets = append(optionsSets, "update_memory_plugin", "add_custom_instructions")
+		}
+	} else {
+		optionsSets = []any{
+			"search_result_progress_messages_with_search_queries",
+			"update_textdoc_response_after_streaming",
+			"deepleo_networking_timeout_10minutes_canmore",
+			"cwc_flux_image",
+			"cwc_code_interpreter",
+			"cwc_code_interpreter_amsfix",
+			"cwcfluxgptv",
+			"flux_v3_gptv_enable_upload_multi_image_in_turn_wo_ch",
+			"gptvnorm2048",
+			"cwc_code_interpreter_citation_fix",
+			"code_interpreter_interactive_charts",
+			"cwc_code_interpreter_interactive_charts_inline_image",
+			"code_interpreter_matplotlib_patching",
+			"cwc_fileupload_odb",
+		}
+		if flags.MemoryV2 {
+			optionsSets = append(optionsSets, "update_memory_plugin", "add_custom_instructions")
+		}
+		optionsSets = append(optionsSets,
+			"cwc_flux_v3",
+			"flux_v3_progress_messages",
+			"enable_batch_token_processing",
+			"enable_gg_gpt",
+			"flux_v3_references",
+			"flux_v3_references_entities",
+			"flux_v3_references_ci",
+			"add_filestore_filetype",
+			"cwc_code_interpreter_citation_sourceannotations",
+			"cdxcwc_code_interpreter_hallucinated_url_filter",
+			"flux_v3_image_gen_enable_dimensions",
+			"flux_v3_image_gen_enable_non_watermarked_storage",
+			"flux_v3_image_gen_enable_icon_dimensions",
+			"flux_v3_image_gen_enable_system_text_with_params",
+			"flux_v3_image_gen_enable_designer_dimensions_meta_prompting_in_system_prompts",
+			"flux_v3_image_gen_enable_story",
+			"rich_responses")
+	}
+	if flags.DeepWork {
+		optionsSets = append(optionsSets, "enable_deep_work")
+	}
+	if flags.ComputerUse {
+		optionsSets = append(optionsSets, "enable_computer_use")
+	}
+	if flags.RealtimeVoice {
+		optionsSets = append(optionsSets, "enable_realtime_voice")
+	}
+	if flags.SystemPromptOverride {
+		optionsSets = append(optionsSets, "enable_system_prompt_override")
+	}
+	if flags.DesignerImageGen4o {
+		optionsSets = append(optionsSets, "enable_designer_image_gen_4o")
+	}
+	if flags.CodeCanvas {
+		optionsSets = append(optionsSets, "feature.enableCodeCanvas")
+	}
+	if flags.SydneyReconnect {
+		optionsSets = append(optionsSets, "enable_sydney_reconnect")
+	}
+	return optionsSets
 }
 
 // parseReference 解析单条引用。HAR 报告 05 §4.1 证实标题/摘要/来源实际

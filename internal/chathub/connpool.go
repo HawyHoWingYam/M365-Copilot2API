@@ -4,6 +4,8 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,11 +44,48 @@ func NewConnPool(dialer *websocket.Dialer, header http.Header) *ConnPool {
 	return p
 }
 
+func isStreamHubURL(wsURL string) bool {
+	return strings.Contains(strings.ToLower(wsURL), "/streamhub/")
+}
+
+func dialHeadersForURL(base http.Header, wsURL string) http.Header {
+	var h http.Header
+	if base != nil {
+		h = base.Clone()
+	} else {
+		h = make(http.Header)
+	}
+	if isStreamHubURL(wsURL) {
+		h.Set("Origin", "https://copilot.cloud.microsoft")
+		h.Set("Referer", "https://copilot.cloud.microsoft/")
+	}
+	return h
+}
+
+func wsPoolProfileKey(wsURL string) string {
+	if wsURL == "" {
+		return ""
+	}
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	return u.Path + "|agent=" + q.Get("agent") + "|lic=" + q.Get("licenseType") + "|scn=" + q.Get("scenario") + "|nomem=" + q.Get("disableMemory")
+}
+
 func (p *ConnPool) key(oid, tid string) string { return oid + "|" + tid }
+
+func (p *ConnPool) keyForURL(oid, tid, wsURL string) string {
+	if profile := wsPoolProfileKey(wsURL); profile != "" {
+		return oid + "|" + tid + "|" + profile
+	}
+	return oid + "|" + tid
+}
 
 func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*websocket.Conn, string, bool, error) {
 	p.mu.Lock()
-	key := p.key(oid, tid)
+	key := p.keyForURL(oid, tid, wsURL)
 	conns := p.conns[key]
 	for i := len(conns) - 1; i >= 0; i-- {
 		pc := conns[i]
@@ -61,7 +100,7 @@ func (p *ConnPool) Take(ctx context.Context, oid, tid string, wsURL string) (*we
 	}
 	p.mu.Unlock()
 
-	conn, resp, err := p.dialer.DialContext(ctx, wsURL, p.header.Clone())
+	conn, resp, err := p.dialer.DialContext(ctx, wsURL, dialHeadersForURL(p.header, wsURL))
 	if err != nil {
 		if resp != nil {
 			log.Printf("[connpool] dial failed oid=%s status=%d", oid, resp.StatusCode)
@@ -75,7 +114,7 @@ func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
 	if wsURL == "" {
 		return false
 	}
-	key := p.key(acc.OID, acc.TID)
+	key := p.keyForURL(acc.OID, acc.TID, wsURL)
 
 	p.mu.Lock()
 	if len(p.conns[key]) >= maxPoolPerKey {
@@ -84,7 +123,7 @@ func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
 	}
 	p.mu.Unlock()
 
-	conn, resp, err := p.dialer.DialContext(ctx, wsURL, p.header.Clone())
+	conn, resp, err := p.dialer.DialContext(ctx, wsURL, dialHeadersForURL(p.header, wsURL))
 	if err != nil {
 		if resp != nil {
 			log.Printf("[connpool] warm dial failed oid=%s status=%d err=%v", acc.OID, resp.StatusCode, err)
@@ -122,7 +161,8 @@ func (p *ConnPool) Warm(ctx context.Context, acc Account, wsURL string) bool {
 }
 
 // Idle returns how many pooled, still-fresh connections this pool currently
-// holds for the account. Used by the keeper to refill only the real gap.
+// holds for the account across all URL profiles. Used by the keeper to refill
+// only the real gap.
 func (p *ConnPool) Idle(oid, tid string) int {
 	if p == nil {
 		return 0
@@ -130,8 +170,33 @@ func (p *ConnPool) Idle(oid, tid string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
+	base := p.key(oid, tid)
+	prefix := base + "|"
 	n := 0
-	for _, pc := range p.conns[p.key(oid, tid)] {
+	for k, conns := range p.conns {
+		if k != base && !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		for _, pc := range conns {
+			if now.Sub(pc.created) < 2*time.Minute && pc.handshook {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// IdleForURL returns how many pooled, still-fresh connections match the exact
+// account + WebSocket URL profile (agent/licenseType/scenario/disableMemory).
+func (p *ConnPool) IdleForURL(oid, tid, wsURL string) int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	n := 0
+	for _, pc := range p.conns[p.keyForURL(oid, tid, wsURL)] {
 		if now.Sub(pc.created) < 2*time.Minute && pc.handshook {
 			n++
 		}

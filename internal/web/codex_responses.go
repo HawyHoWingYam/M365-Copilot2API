@@ -9,6 +9,14 @@ import (
 	"github.com/google/uuid"
 )
 
+func copyWorkIQResponseMetadata(dst, src map[string]any) {
+	for _, key := range []string{"citations", "workiq", "work_iq"} {
+		if value, ok := src[key]; ok {
+			dst[key] = value
+		}
+	}
+}
+
 // writeResponsesResult projects an internal OpenAI-style result into the
 // Responses events and completion shape consumed by Codex.
 func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src map[string]any, registries ...*responseToolRegistry) {
@@ -58,6 +66,7 @@ func writeResponsesResult(w http.ResponseWriter, model string, stream bool, src 
 		if route, ok := upstreamM365["model_route"]; ok {
 			m365["model_route"] = route
 		}
+		copyWorkIQResponseMetadata(m365, upstreamM365)
 	}
 	resp := map[string]any{"id": id, "object": "response", "created_at": time.Now().Unix(), "status": "completed", "model": model, "output": output, "usage": usage, "m365": m365}
 	if !stream {

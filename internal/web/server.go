@@ -35,6 +35,10 @@ type pendingPKCE struct {
 	Account     any
 	Error       string
 	RedirectURI string
+	// Kind is empty for the ChatHub account login and "workiq" for the
+	// separate delegated Work IQ credential link.
+	Kind      string
+	AccountID string
 }
 
 func (s *Server) getRateLimitCooldown() time.Duration {
@@ -46,7 +50,7 @@ func (s *Server) getRateLimitCooldown() time.Duration {
 }
 
 func (s *Server) featureFlags() chathub.FeatureFlags {
-	cfg := s.settings.get()
+	cfg := s.runtimeConfig()
 	return chathub.FeatureFlags{
 		MemoryV2:             cfg.EnableMemoryV2,
 		DeepWork:             cfg.EnableDeepWork,
@@ -304,7 +308,7 @@ func (s *Server) PreheatPool() {
 				reqID := uuid.NewString()
 				sid := uuid.NewString()
 				cid := uuid.NewString()
-				wsURL, err := chathub.BuildWSURL(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, sid, cid, reqID, cfg.LicenseType, cfg.Scenario)
+				wsURL, err := chathub.BuildWSURLWithProfile(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, sid, cid, reqID, cfg.LicenseType, cfg.Scenario, false, cfg.EnableWorkIQ)
 				if err != nil {
 					return
 				}
@@ -401,7 +405,7 @@ func (s *Server) keepPoolWarm() {
 			go func(a auth.AccountToken, cl *chathub.Client) {
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				wsURL, err := chathub.BuildWSURL(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, uuid.NewString(), uuid.NewString(), uuid.NewString(), cfg.LicenseType, cfg.Scenario)
+				wsURL, err := chathub.BuildWSURLWithProfile(chathub.Account{AccessToken: a.AccessToken, OID: a.OID, TID: a.TID}, uuid.NewString(), uuid.NewString(), uuid.NewString(), cfg.LicenseType, cfg.Scenario, false, cfg.EnableWorkIQ)
 				if err != nil {
 					return
 				}
@@ -534,6 +538,7 @@ func (s *Server) Routes() http.Handler {
 	m.HandleFunc("/api/accounts/delete", s.deleteAccount)
 	m.HandleFunc("/api/accounts/provision", s.provisionAccount)
 	m.HandleFunc("/api/accounts/bind-proxy", s.bindProxy)
+	m.HandleFunc("/api/accounts/workiq/link", s.workIQLinkAccount)
 	m.HandleFunc("/api/auth/start", s.startPKCE)
 	m.HandleFunc("/api/auth/status", s.pkceStatus)
 	m.HandleFunc("/api/auth/callback", s.callbackPKCE)
@@ -864,6 +869,7 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt        time.Time  `json:"expiresAt,omitempty"`
 		UpdatedAt        time.Time  `json:"updatedAt,omitempty"`
 		BoundProxy       string     `json:"boundProxy,omitempty"`
+		WorkIQLinked     bool       `json:"workIQLinked"`
 	}
 	out := make([]view, 0, len(list))
 	for _, a := range list {
@@ -896,6 +902,7 @@ func (s *Server) accounts(w http.ResponseWriter, r *http.Request) {
 			CooldownUntil:  cooldownUntil, Throttling: throttling, Concurrency: concurrency,
 			OID: a.OID, TID: a.TID,
 			ExpiresAt: a.ExpiresAt, UpdatedAt: a.UpdatedAt, BoundProxy: a.BoundProxy,
+			WorkIQLinked: a.WorkIQAccessToken != "",
 		})
 	}
 	jsonOut(w, map[string]any{"accounts": out, "health": s.accountPool.Snapshot()})
@@ -1219,6 +1226,10 @@ func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
 	redirectURI := p.RedirectURI
 	if redirectURI == "" {
 		redirectURI = auth.RedirectURI()
+	}
+	if p.Kind == "workiq" {
+		s.callbackWorkIQLink(w, state, p, code, redirectURI)
+		return
 	}
 	tok, err := auth.ExchangeCode(code, p.Verifier, redirectURI)
 	if err != nil {
@@ -1603,11 +1614,14 @@ type responseFormat struct {
 }
 
 func shouldRetryMagicTone(tone string, err error) bool {
-	return !strictModelMode() && tone != "magic" && IsEmptyCompletion(err)
+	return !strictModelMode() && !strings.EqualFold(tone, "magic") && IsEmptyCompletion(err)
 }
 
 func modelTone(model string) string {
-	switch strings.ToLower(strings.TrimSpace(model)) {
+	canonical, _ := normalizeRequestedModel(model)
+	switch strings.ToLower(strings.TrimSpace(canonical)) {
+	case "auto":
+		return "Magic"
 	case "gpt-5.2":
 		return "Gpt_5_2_Chat"
 	case "gpt-5.2-reasoning":
@@ -1712,6 +1726,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 	defer cancel()
 	chatSettings := s.settings.get()
+	chatFlags := s.featureFlagsWithWorkIQ(resolveWorkIQEnabled(r, nil, chatSettings))
 	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{
 		AccessToken: acc.AccessToken,
 		OID:         acc.OID,
@@ -1727,7 +1742,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 		ConversationSignature: body.ConversationSignature,
 		PreviousMessages:      body.PreviousMessages,
 		ConnectedFederatedIDs: body.ConnectedFederatedIDs,
-		FeatureFlags:          s.featureFlags(),
+		FeatureFlags:          chatFlags,
 	})
 	if err != nil {
 		originalErr := err
@@ -1757,7 +1772,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 					ConversationSignature: body.ConversationSignature,
 					PreviousMessages:      body.PreviousMessages,
 					ConnectedFederatedIDs: body.ConnectedFederatedIDs,
-					FeatureFlags:          s.featureFlags(),
+					FeatureFlags:          chatFlags,
 				})
 				cancel2()
 				if err2 == nil {
@@ -1815,7 +1830,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request) {
 					ConversationSignature: body.ConversationSignature,
 					PreviousMessages:      body.PreviousMessages,
 					ConnectedFederatedIDs: body.ConnectedFederatedIDs,
-					FeatureFlags:          s.featureFlags(),
+					FeatureFlags:          chatFlags,
 				})
 				if err2 == nil {
 					s.accountPool.MarkFailure(acc.ID, originalErr, s.getRateLimitCooldown())
@@ -2060,10 +2075,12 @@ type oaiReq struct {
 	Reasoning           *reasoningConfig     `json:"reasoning,omitempty"`
 	ReasoningEffort     string               `json:"reasoning_effort,omitempty"`
 	Metadata            *oaiMetadata         `json:"metadata,omitempty"`
+	workIQ              bool
 }
 
 type oaiMetadata struct {
-	CopilotTempSession bool `json:"copilot_temp_session"`
+	CopilotTempSession bool  `json:"copilot_temp_session"`
+	WorkIQ             *bool `json:"work_iq,omitempty"`
 }
 
 func (r *oaiReq) shouldSendStreamUsage() bool {
@@ -2153,22 +2170,45 @@ func normalizeLegacyTools(body *oaiReq) {
 	}
 }
 
+func hasToolHistory(messages []oaiMsg) bool {
+	for _, m := range messages {
+		if strings.EqualFold(strings.TrimSpace(m.Role), "tool") || len(m.ToolCalls) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func buildAnswerRequest(answerPrompt, tone string, body oaiReq, ledger agentLedger, planningMode string, mcpServerURL string, cfg runtimeSettings, flags chathub.FeatureFlags, locale chathubLocale, disableMemory bool) chathub.Request {
 	if len(ledger.Completed) > 0 || len(ledger.Pending) > 0 {
 		answerPrompt += "\n" + ledger.RouterContext()
 	}
 	if len(ledger.Completed) > 0 {
-		answerPrompt += "\nFINAL ANSWER RULE: Report only actions supported by completed tool results. If the goal is not fully verified, state exactly what remains unconfirmed."
+		if flags.WorkIQ {
+			answerPrompt += "\nBase your response on the completed tool outputs above and note anything unverified."
+		} else {
+			answerPrompt += "\nFINAL ANSWER RULE: Report only actions supported by completed tool results. If the goal is not fully verified, state exactly what remains unconfirmed."
+		}
 	}
 	if planningMode == "router" {
-		answerPrompt += "\nFINAL USER-FACING ANSWER: Answer the user's current request naturally in the language they requested. Never emit the gateway's internal NO_TOOL_NEEDED or CALL_TOOL control text as prose; if a declared tool is needed, use a structured tool call."
+		if flags.WorkIQ {
+			if len(body.Tools) > 0 {
+				answerPrompt += "\nRespond naturally in the user's language without internal routing keywords."
+			}
+		} else {
+			answerPrompt += "\nFINAL USER-FACING ANSWER: Answer the user's current request naturally in the language they requested. Never emit the gateway's internal NO_TOOL_NEEDED or CALL_TOOL control text as prose; if a declared tool is needed, use a structured tool call."
+		}
 	}
-	req := chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments, LicenseType: cfg.LicenseType, Scenario: cfg.Scenario, FeatureFlags: flags, Locale: locale.Locale, Market: locale.Market, TimeZone: locale.TimeZone, TimeZoneOffset: locale.TimeZoneOffset, DeviceOS: locale.DeviceOS, DisableMemory: disableMemory}
+	convID, sessID := body.ConversationID, body.SessionID
+	if flags.WorkIQ && hasToolHistory(body.Messages) {
+		convID, sessID = "", ""
+	}
+	req := chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: convID, SessionID: sessID, Attachments: body.Attachments, LicenseType: cfg.LicenseType, Scenario: cfg.Scenario, FeatureFlags: flags, Locale: locale.Locale, Market: locale.Market, TimeZone: locale.TimeZone, TimeZoneOffset: locale.TimeZoneOffset, DeviceOS: locale.DeviceOS, DisableMemory: disableMemory}
 	if planningMode == "native" {
 		req.Tools = body.Tools
 		req.ToolChoice = body.ToolChoice
 	}
-	if mcpServerURL != "" {
+	if mcpServerURL != "" && !(flags.WorkIQ && planningMode == "router" && body.Stream) {
 		req.Tools = body.Tools
 		if req.ToolChoice == nil {
 			req.ToolChoice = body.ToolChoice
@@ -2233,6 +2273,13 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	if body.Reasoning != nil && strings.TrimSpace(body.Reasoning.Effort) != "" {
 		effort = body.Reasoning.Effort
 	}
+	// External Work IQ REST interception (workiq.svc.cloud.microsoft) is commented out
+	// in favor of native Sydney WebSocket Work IQ (agent=work, scenario=officeweb).
+	// if s.maybeHandleWorkIQ(w, r, &body, requestID, startedAt) {
+	// 	return
+	// }
+	workIQEnabled := resolveWorkIQEnabled(r, &body, s.runtimeConfig())
+	body.workIQ = workIQEnabled
 	if s.isImageModel(body.Model) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "image model must use /v1/images/generations, not chat completions")
 		return
@@ -2248,7 +2295,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	normalizeLegacyTools(&body)
 	body.ConversationID = firstNonEmpty(body.ConversationID, body.ConversationIDC)
 	body.SessionID = firstNonEmpty(body.SessionID, body.SessionIDC)
-	log.Printf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), len(raw))
+	log.Printf("[req-trace] id=%s stage=body_parsed messages=%d tools=%d choice=%s work_iq=%t raw_bytes=%d", requestID, len(body.Messages), len(body.Tools), normalizedToolChoiceMode(body.ToolChoice), workIQEnabled, len(raw))
 	tempSessionRequested := body.Metadata != nil && body.Metadata.CopilotTempSession
 	explicitTenant, explicitChatID := tenantFromRequest(r), strings.TrimSpace(r.Header.Get(sessionHeaderName))
 	resolvedConversationID := ""
@@ -2256,6 +2303,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	if !tempSessionRequested && s.sessionResolver != nil {
 		applyBinding := func(binding sessionBinding) bool {
 			if (body.ConversationID != "" && body.ConversationID != binding.ConversationID) || (body.SessionID != "" && body.SessionID != binding.SessionID) {
+				return false
+			}
+			if body.ConversationID == "" && binding.WorkIQ != workIQEnabled {
 				return false
 			}
 			body.AccountID = firstNonEmpty(body.AccountID, binding.AccountID)
@@ -2411,9 +2461,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "messages required")
 		return
 	}
-	if answer, ok := publicIdentityAnswer(body.Messages, body.Model); ok && responseFormat == nil && scope == nil {
-		s.writePublicIdentityChatResponse(w, r, &body, prompt, answer, tone, startedAt)
-		return
+	if !workIQEnabled {
+		if answer, ok := publicIdentityAnswer(body.Messages, body.Model); ok && responseFormat == nil && scope == nil {
+			s.writePublicIdentityChatResponse(w, r, &body, prompt, answer, tone, startedAt)
+			return
+		}
 	}
 
 	tempSession := body.Metadata != nil && body.Metadata.CopilotTempSession
@@ -2424,7 +2476,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	}
 	answerPrompt := prompt
 	fullAttachments := body.Attachments
-	if resolvedHistoryLen > 0 && resolvedHistoryLen < len(body.Messages) {
+	if resolvedHistoryLen > 0 && resolvedHistoryLen < len(body.Messages) && !(workIQEnabled && hasToolHistory(body.Messages)) {
 		incPrompt, incAtt := flattenPromptMessages(body.Messages[resolvedHistoryLen:], nil)
 		incPrompt = strings.TrimSpace(incPrompt)
 		if incPrompt != "" {
@@ -2509,6 +2561,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// was provided by client, session key, user session, or session resolver.
 	convReused := false
 	convCacheModel := firstNonEmpty(body.Model, "m365-copilot")
+	if workIQEnabled {
+		convCacheModel += ":workiq"
+	} else {
+		convCacheModel += ":web"
+	}
 	if body.ConversationID == "" && strings.TrimSpace(r.Header.Get(sessionHeaderName)) == "" && len(body.Messages) > 1 &&
 		(body.Metadata == nil || !body.Metadata.CopilotTempSession) {
 		sysHash := systemPromptHash(body.Messages)
@@ -2577,8 +2634,25 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	account := chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}
 	localeInfo := parseLocaleFromHeaders(r)
+	reqFlags := s.featureFlagsWithWorkIQ(workIQEnabled)
 	boundRequest := func(text string) chathub.Request {
-		return chathub.Request{Text: text, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario}
+		return chathub.Request{
+			Text: text, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID,
+			Attachments: body.Attachments, LicenseType: toolCfg.LicenseType, Scenario: toolCfg.Scenario,
+			FeatureFlags: reqFlags, Locale: localeInfo.Locale, Market: localeInfo.Market,
+			TimeZone: localeInfo.TimeZone, TimeZoneOffset: localeInfo.TimeZoneOffset,
+			DeviceOS: localeInfo.DeviceOS, DisableMemory: tempSession,
+		}
+	}
+	routerBoundRequest := func(text string) chathub.Request {
+		r := boundRequest(text)
+		if workIQEnabled {
+			r.ConversationID = ""
+			r.SessionID = ""
+			r.DisableMemory = true
+			r.FeatureFlags = s.featureFlagsWithWorkIQ(false)
+		}
+		return r
 	}
 	rememberBinding := func(result chathub.Result) {
 		if result.ConversationID != "" {
@@ -2632,9 +2706,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		// Only fall through to text streaming when the router explicitly selects
 		// no tool; this prevents a natural-language preamble from becoming a
 		// completed assistant turn with the actual call lost.
-		routePrompt := modelToolRouterPrompt(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
+		routePrompt := modelToolRouterPromptWithWorkIQ(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice, workIQEnabled)
 		log.Printf("[req-trace] id=%s stage=router_start prompt_len=%d tools=%d choice=%s", requestID, len(routePrompt), len(toolMaps), normalizedToolChoiceMode(body.ToolChoice))
-		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, boundRequest(routePrompt))
+		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, routerBoundRequest(routePrompt))
 		log.Printf("[req-trace] id=%s stage=router_return elapsed_ms=%d err=%t", requestID, time.Since(startedAt).Milliseconds(), routeErr != nil)
 		if routeErr != nil {
 			log.Printf("[tool-router] failed account=%s err=%v", acc.ID, routeErr)
@@ -2645,13 +2719,15 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		rememberBinding(routeRes)
+		if !workIQEnabled {
+			rememberBinding(routeRes)
+		}
 		calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
 		calls = filterCompletedCalls(calls, ledger)
 		calls, _ = validateCalls("router", calls)
 		if !parsed {
-			repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, boundRequest(`Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n`+compactToolResult(routeRes.Text, 6000)))
-			if repairErr == nil {
+			repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, routerBoundRequest(`Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Use {"calls":[]} if no tool is needed. OUTPUT:\n`+compactToolResult(routeRes.Text, 6000)))
+			if repairErr == nil && !workIQEnabled {
 				rememberBinding(repairRes)
 			}
 			if repairErr == nil {
@@ -2678,7 +2754,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Stream {
-		answerReq := buildAnswerRequest(routerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+		answerReq := buildAnswerRequest(routerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 		answerReq.DisableWebSearch = disableWebSearch
 		answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 		answerPrompt = answerReq.Text
@@ -3183,7 +3259,9 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		finishChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "m365": map[string]any{"model_route": routeForResult(res).metadata()}}
+		finishM365 := compatM365Metadata(res, routeForResult(res))
+		finishM365["work_iq"] = workIQEnabled
+		finishChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "m365": finishM365}
 		if res.Throttling != nil {
 			finishChunk["x_m365_throttling"] = res.Throttling
 		}
@@ -3210,8 +3288,8 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	// Ask the upstream model to select and validate the next tool. The gateway
 	// remains tool-agnostic; it only validates and serializes the decision.
 	if planningMode == "router" && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
-		routePrompt := modelToolRouterPrompt(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
-		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, boundRequest(routePrompt))
+		routePrompt := modelToolRouterPromptWithWorkIQ(routerTaskPrompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice, workIQEnabled)
+		routeRes, routeErr := s.chatWithAccount(ctx, acc.ID, account, routerBoundRequest(routePrompt))
 		if routeErr != nil {
 			s.accountPool.MarkFailure(acc.ID, routeErr, s.getRateLimitCooldown())
 			if !conversationBound && (scope == nil || !explicitAccount) && IsFailoverRetriable(routeErr) {
@@ -3219,7 +3297,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				if nerr == nil {
 					ctx2, cancel2 := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 					defer cancel2()
-					if res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, boundRequest(routePrompt)); err2 == nil {
+					if res2, err2 := s.chatWithAccount(ctx2, next.ID, chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}, routerBoundRequest(routePrompt)); err2 == nil {
 						routeRes, routeErr = res2, nil
 						acc = next
 						account = chathub.Account{AccessToken: next.AccessToken, OID: next.OID, TID: next.TID}
@@ -3242,12 +3320,16 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			}
 			s.accountPool.MarkSuccess(acc.ID)
 		}
-		rememberBinding(routeRes)
+		if !workIQEnabled {
+			rememberBinding(routeRes)
+		}
 		calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
 		if !parsed {
-			repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, boundRequest(`Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Do not invent calls; use {"calls":[]} if unrecoverable. OUTPUT:\n`+compactToolResult(routeRes.Text, 6000)))
+			repairRes, repairErr := s.chatWithAccount(ctx, acc.ID, account, routerBoundRequest(`Repair this tool routing output into JSON only with shape {"calls":[{"name":"function_name","arguments":{}}]}. Do not invent calls; use {"calls":[]} if unrecoverable. OUTPUT:\n`+compactToolResult(routeRes.Text, 6000)))
 			if repairErr == nil {
-				rememberBinding(repairRes)
+				if !workIQEnabled {
+					rememberBinding(repairRes)
+				}
 				calls, parsed = parseModelToolDecision(repairRes.Text, toolMaps, body.ToolChoice)
 			}
 			if !parsed {
@@ -3278,9 +3360,11 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			retryText := `Select at least one required next tool call from FUNCTION_DEFINITIONS. Validate every argument against its schema. Return JSON only as {"calls":[{"name":"function_name","arguments":{}}]}.
 APPLICATION_REQUEST_AND_EVIDENCE:
 ` + prompt + "\n" + ledger.RouterContext() + "\nFUNCTION_DEFINITIONS:\n" + string(defs)
-			retryRes, retryErr := s.chatWithAccount(ctx, acc.ID, account, boundRequest(retryText))
+			retryRes, retryErr := s.chatWithAccount(ctx, acc.ID, account, routerBoundRequest(retryText))
 			if retryErr == nil {
-				rememberBinding(retryRes)
+				if !workIQEnabled {
+					rememberBinding(retryRes)
+				}
 				calls, parsed = parseModelToolDecision(retryRes.Text, toolMaps, body.ToolChoice)
 				calls = filterCompletedCalls(calls, ledger)
 				calls, _ = validateCalls("router", calls)
@@ -3305,7 +3389,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			return
 		}
 	}
-	answerReq := buildAnswerRequest(routerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), s.featureFlags(), localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
+	answerReq := buildAnswerRequest(routerTaskPrompt, tone, body, ledger, planningMode, mcpServerURL, s.settings.get(), reqFlags, localeInfo, body.Metadata != nil && body.Metadata.CopilotTempSession)
 	answerReq.DisableWebSearch = disableWebSearch
 	answerReq.FirstTokenTimeout = time.Duration(s.settings.get().FirstTokenTimeoutSeconds) * time.Second
 	answerPrompt = answerReq.Text
@@ -3901,7 +3985,9 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 		_ = sw3.data(string(b))
 		pt := EstimateTokens(prompt)
 		ct := EstimateTokens(res.Text)
-		usageChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}, "m365": map[string]any{"model_route": routeForResult(res).metadata()}}
+		usageM365 := compatM365Metadata(res, routeForResult(res))
+		usageM365["work_iq"] = workIQEnabled
+		usageChunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}, "usage": map[string]any{"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}, "m365": usageM365}
 		if res.Throttling != nil {
 			usageChunk["x_m365_throttling"] = res.Throttling
 		}
@@ -3952,6 +4038,8 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			w.Header().Set("X-M365-Scores", string(b))
 		}
 	}
+	respM365 := compatM365Metadata(res, routeForResult(res))
+	respM365["work_iq"] = workIQEnabled
 	jsonOut(w, map[string]any{
 		"id":      id,
 		"object":  "chat.completion",
@@ -3962,7 +4050,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 			"message":       assistant,
 			"finish_reason": "stop",
 		}},
-		"m365": compatM365Metadata(res, routeForResult(res)),
+		"m365": respM365,
 		"usage": map[string]any{
 			"prompt_tokens":     pt,
 			"completion_tokens": ct,

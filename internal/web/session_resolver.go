@@ -49,6 +49,7 @@ type sessionBinding struct {
 	// tenant via byExplicit so two tenants may use the same id without colliding.
 	ExplicitID string `json:"explicitId,omitempty"`
 	SessionKey string `json:"sessionKey,omitempty"`
+	WorkIQ     bool   `json:"workIQ,omitempty"`
 }
 
 type sessionResolver struct {
@@ -335,7 +336,7 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 	// 浜戠瀵硅瘽锛屼絾鍙湪鍚屼竴 IP/UA 鎸囩汗涓嬶紝閬垮厤鐭秷鎭湪涓嶅悓鐢ㄦ埛闂翠簰绔?
 	// HistoryLen 杩斿洖璇ュ墠缂€闀垮害锛屼笂灞傛嵁姝ゅ彧鍙戦€?messages[HistoryLen:] 澧為噺銆?
 	ipFinger := clientIPFingerprint(r)
-	if bestID, n := sr.matchContextLocked(tenant, ipFinger, body.Messages); bestID != "" {
+	if bestID, n := sr.matchContextLocked(tenant, ipFinger, body.workIQ, body.Messages); bestID != "" {
 		sess := sr.sessions[bestID]
 		sess.LastUsedAt = time.Now().UTC()
 		sr.sessions[bestID] = sess
@@ -352,7 +353,7 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 
 	// 寮辩害鏉熷厹搴曪細鍐呭涓嶆瀯鎴愪弗鏍煎墠缂€锛屼絾涓庢煇涓巻鍙查珮搴︾浉浼硷紙濡傚鎴风
 	// 鏈湴鎴柇浜嗗巻鍙诧級锛屼粛澶嶇敤璇ヤ細璇濄€傛鏃跺閲忚竟鐣屾湭鐭ワ紝涓婂眰鍙戦€佸叏閲忋€?
-	suffixID, suffixN := sr.matchSuffixLocked(tenant, ipFinger, body.Messages)
+	suffixID, suffixN := sr.matchSuffixLocked(tenant, ipFinger, body.workIQ, body.Messages)
 	if suffixID != "" {
 		sess := sr.sessions[suffixID]
 		sess.LastUsedAt = time.Now().UTC()
@@ -371,7 +372,7 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 	return ResolveResult{IsNew: true}
 }
 
-func (sr *sessionResolver) matchSuffixLocked(tenant, ipFinger string, messages []oaiMsg) (string, int) {
+func (sr *sessionResolver) matchSuffixLocked(tenant, ipFinger string, workIQ bool, messages []oaiMsg) (string, int) {
 	if len(messages) < 2 {
 		return "", 0
 	}
@@ -390,6 +391,9 @@ func (sr *sessionResolver) matchSuffixLocked(tenant, ipFinger string, messages [
 			continue
 		}
 		if sess.IPFingerprint != ipFinger {
+			continue
+		}
+		if sess.WorkIQ != workIQ {
 			continue
 		}
 		hist := sess.ContextHistory
@@ -423,7 +427,7 @@ func suffixMatchLen(hist, msgs []oaiMsg) int {
 // matchContextLocked 浠庡叏閮ㄤ細璇濅腑鎵惧埌鍏?contextHistory 涓ユ牸浣滀负娑堟伅鍓嶇紑鐨?
 // 閭ｄ釜浼氳瘽锛涘彧閫夊墠缂€鏈€闀跨殑涓€涓紝閬垮厤鐭墠缂€鍦ㄤ笉鍚屼細璇濋棿浜掓挒銆傝繑鍥?
 // (sessionID, 鍖归厤鍒扮殑娑堟伅鏉℃暟)銆?
-func (sr *sessionResolver) matchContextLocked(tenant, ipFinger string, messages []oaiMsg) (string, int) {
+func (sr *sessionResolver) matchContextLocked(tenant, ipFinger string, workIQ bool, messages []oaiMsg) (string, int) {
 	if len(messages) == 0 {
 		return "", 0
 	}
@@ -441,6 +445,9 @@ func (sr *sessionResolver) matchContextLocked(tenant, ipFinger string, messages 
 			continue
 		}
 		if sess.IPFingerprint != ipFinger {
+			continue
+		}
+		if sess.WorkIQ != workIQ {
 			continue
 		}
 		n := contextPrefixLen(sess.ContextHistory, messages)
@@ -935,6 +942,7 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 		sess.ContextFinger = contextFingerprint(history)
 		sess.ContextHistory = history
 		sess.Tenant = tenant
+		sess.WorkIQ = body.workIQ
 		if explicitID != "" {
 			sess.ExplicitID = explicitID
 		}
@@ -968,6 +976,7 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 		PendingToolCalls: pending,
 		Tenant:           tenant,
 		ExplicitID:       explicitID,
+		WorkIQ:           body.workIQ,
 		SessionKey:       body.SessionKey,
 	}
 	sr.reindexLocked(sess)

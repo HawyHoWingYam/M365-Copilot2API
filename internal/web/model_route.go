@@ -63,7 +63,10 @@ func modelRoute(requestedModel, tone, confirmedModel string) modelRouteInfo {
 	}
 	if confirmedModel != "" {
 		info.UpstreamModel = confirmedModel
-		if strings.EqualFold(strings.TrimSpace(confirmedModel), info.RequestedModel) {
+		requestedCanon, _ := normalizeRequestedModel(info.RequestedModel)
+		if strings.EqualFold(strings.TrimSpace(confirmedModel), info.RequestedModel) ||
+			strings.EqualFold(strings.TrimSpace(confirmedModel), requestedCanon) ||
+			strings.EqualFold(info.UpstreamTone, "Magic") {
 			info.Verification = "verified"
 		} else {
 			info.Verification = "mismatch"

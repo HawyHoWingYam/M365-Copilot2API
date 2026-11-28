@@ -35,6 +35,12 @@ type AccountToken struct {
 	TID               string    `json:"tid,omitempty"`
 	ClientID          string    `json:"clientId,omitempty"`
 	BoundProxy        string    `json:"boundProxy,omitempty"`
+	// Work IQ REST credentials are account-scoped because the delegated
+	// WorkIQAgent.Ask permission must be consented per signed-in user. They are
+	// a separate client from ChatHub, so both tokens are stored separately.
+	WorkIQAccessToken  string    `json:"workIQAccessToken,omitempty"`
+	WorkIQRefreshToken string    `json:"workIQRefreshToken,omitempty"`
+	WorkIQExpiresAt    time.Time `json:"workIQExpiresAt,omitempty"`
 }
 
 type Cache struct {
@@ -97,7 +103,10 @@ func masterKeyRaw() string {
 	return raw
 }
 
-// deriveKey 用固定 pepper 对主密钥原文做 HMAC-SHA256 派生出 32 字节 AES 密钥。
+// EncryptionKeyConfigured reports whether tokens can be encrypted with an
+// operator-provided secret instead of the legacy public fallback.
+func EncryptionKeyConfigured() bool { return masterKeyRaw() != "" }
+
 func deriveKey(raw string) []byte {
 	pepper := []byte("m365-copilot2api-pepper-v1")
 	mac := hmac.New(sha256.New, pepper)
@@ -274,6 +283,16 @@ func OpenStore(path string) (*Store, error) {
 		} else if isEncrypted(a.RefreshToken) {
 			log.Printf("[security] WARNING: failed to decrypt refresh token for account %s (email=%s): %v. Token kept as-is; refresh will fail until M365_MASTER_KEY matches the encryption key.", a.ID, a.Email, err)
 		}
+		if dec, err := decryptRefreshToken(a.WorkIQAccessToken); err == nil {
+			a.WorkIQAccessToken = dec
+		} else if isEncrypted(a.WorkIQAccessToken) {
+			log.Printf("[security] WARNING: failed to decrypt Work IQ token for account %s: %v", a.ID, err)
+		}
+		if dec, err := decryptRefreshToken(a.WorkIQRefreshToken); err == nil {
+			a.WorkIQRefreshToken = dec
+		} else if isEncrypted(a.WorkIQRefreshToken) {
+			log.Printf("[security] WARNING: failed to decrypt Work IQ refresh token for account %s: %v", a.ID, err)
+		}
 		if a.OID == "" {
 			a.OID = a.ID
 		}
@@ -300,6 +319,20 @@ func (s *Store) saveLocked() error {
 				return err
 			}
 			encData.Accounts[i].RefreshToken = enc
+		}
+		if a.WorkIQAccessToken != "" {
+			enc, err := encryptRefreshToken(a.WorkIQAccessToken)
+			if err != nil {
+				return err
+			}
+			encData.Accounts[i].WorkIQAccessToken = enc
+		}
+		if a.WorkIQRefreshToken != "" {
+			enc, err := encryptRefreshToken(a.WorkIQRefreshToken)
+			if err != nil {
+				return err
+			}
+			encData.Accounts[i].WorkIQRefreshToken = enc
 		}
 	}
 	b, err := json.MarshalIndent(encData, "", "  ")
@@ -468,6 +501,14 @@ func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 			if acc.BoundProxy == "" {
 				acc.BoundProxy = existing.BoundProxy
 			}
+			// Work IQ consent is independent of the ChatHub login, but its
+			// credential is bound to the original object and tenant IDs.
+			if tok.HomeOID != "" && tok.TenantID != "" &&
+				strings.EqualFold(existing.OID, tok.HomeOID) && strings.EqualFold(existing.TID, tok.TenantID) {
+				acc.WorkIQAccessToken = existing.WorkIQAccessToken
+				acc.WorkIQRefreshToken = existing.WorkIQRefreshToken
+				acc.WorkIQExpiresAt = existing.WorkIQExpiresAt
+			}
 			s.data.Accounts[i] = acc
 			found = true
 			break
@@ -514,6 +555,33 @@ func (s *Store) Get(id string) (AccountToken, bool) {
 		}
 	}
 	return AccountToken{}, false
+}
+
+// SetWorkIQToken persists the delegated Work IQ access and refresh tokens for
+// one account. They are encrypted at rest by saveLocked like the ChatHub
+// refresh token and are never written into the ChatHub token fields.
+func (s *Store) SetWorkIQToken(id, accessToken, refreshToken string, expiresAt time.Time) error {
+	if (accessToken != "" || refreshToken != "") && !EncryptionKeyConfigured() {
+		return errors.New("M365_MASTER_KEY or M365_TOKEN_ENCRYPTION_KEY is required before storing Work IQ credentials")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.Accounts {
+		if s.data.Accounts[i].ID == id {
+			previous := s.data.Accounts[i]
+			s.data.Accounts[i].WorkIQAccessToken = accessToken
+			if refreshToken != "" {
+				s.data.Accounts[i].WorkIQRefreshToken = refreshToken
+			}
+			s.data.Accounts[i].WorkIQExpiresAt = expiresAt
+			if err := s.saveLocked(); err != nil {
+				s.data.Accounts[i] = previous
+				return err
+			}
+			return nil
+		}
+	}
+	return errors.New("account not found")
 }
 
 func (s *Store) First() (AccountToken, bool) {

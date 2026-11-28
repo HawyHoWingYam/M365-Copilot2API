@@ -3,12 +3,12 @@ import { api } from "../api";
 import { t, LOCALES, setLocale, getLocale, type Locale } from "../i18n";
 
 const FLAGS: [string, string][] = [
+  ["enableWorkIQ", "Work IQ"],
   ["enableMemoryV2", "Memory V2"],
   ["enableDeepWork", "Deep Work"],
   ["enableComputerUse", "Computer Use"],
   ["enableRealtimeVoice", "Realtime Voice"],
   ["enableSystemPromptOverride", "System Prompt Override"],
-  ["enableImageApi", "Image API"],
   ["enableDesignerImageGen4o", "Designer Image 4o"],
   ["enableCodeCanvas", "Code Canvas"],
   ["enableSydneyReconnect", "Sydney Reconnect"],
@@ -88,9 +88,9 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
         const n = num(f.id);
         if (n !== undefined) body[f.key] = n;
       }
-      body.scenario = (document.getElementById("fScenario") as HTMLSelectElement)?.value;
-      body.licenseType = (document.getElementById("fLicense") as HTMLSelectElement)?.value;
-      body.logLevel = (document.getElementById("fLogLevel") as HTMLSelectElement)?.value;
+      body.scenario = v.scenario ?? "OfficeWebIncludedCopilot";
+      body.licenseType = v.licenseType ?? "Starter";
+      body.logLevel = v.logLevel ?? "info";
       body.listenAddress = (document.getElementById("fListen") as HTMLInputElement)?.value.trim() || undefined;
       document.querySelectorAll<HTMLInputElement>("input[data-ff]").forEach((c) => {
         body[c.dataset.ff!] = c.checked;
@@ -158,15 +158,15 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
           ))}
           <div className="form-group" style={{ margin: 0 }}>
             <label className="form-label" htmlFor="fScenario">{t("Scenario")}</label>
-            <select className="form-input" id="fScenario" defaultValue={gr("scenario") as string}>
-              {["OfficeWebIncludedCopilot", "Bizchat", "CopilotConsumer", "Chathub"].map((s) => (
+            <select className="form-input" id="fScenario" value={gr("scenario") || "OfficeWebIncludedCopilot"} onChange={(e) => setV({ ...v, scenario: e.target.value })}>
+              {["OfficeWebIncludedCopilot", "OfficeWebPaidCopilot", "officeweb", "Bizchat", "CopilotConsumer", "Chathub"].map((s) => (
                 <option key={s} value={s}>{s}</option>
               ))}
             </select>
           </div>
           <div className="form-group" style={{ margin: 0 }}>
             <label className="form-label" htmlFor="fLicense">{t("License")}</label>
-            <select className="form-input" id="fLicense" defaultValue={gr("licenseType") as string}>
+            <select className="form-input" id="fLicense" value={gr("licenseType") || "Starter"} onChange={(e) => setV({ ...v, licenseType: e.target.value })}>
               {["Starter", "Premium", "Free", "BCAIS", "BCSWW", "BCWAF", "BCWBF"].map((s) => (
                 <option key={s} value={s}>{s}</option>
               ))}
@@ -174,7 +174,7 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
           </div>
           <div className="form-group" style={{ margin: 0 }}>
             <label className="form-label" htmlFor="fLogLevel">{t("Log level")}</label>
-            <select className="form-input" id="fLogLevel" defaultValue={gr("logLevel") as string}>
+            <select className="form-input" id="fLogLevel" value={gr("logLevel") || "info"} onChange={(e) => setV({ ...v, logLevel: e.target.value })}>
               {["silent", "error", "warn", "info", "debug"].map((s) => (
                 <option key={s} value={s}>{s}</option>
               ))}

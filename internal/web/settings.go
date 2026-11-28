@@ -31,6 +31,8 @@ var defaultModelMappings = []modelMapping{}
 
 var publicModelID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
+var workIQClientIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
 var configurableCodexModels = []string{
 	"gpt-5.2",
 	"gpt-5.4",
@@ -79,6 +81,8 @@ type runtimeSettings struct {
 	EnableDesignerImageGen4o          bool           `json:"enableDesignerImageGen4o"`
 	EnableCodeCanvas                  bool           `json:"enableCodeCanvas"`
 	EnableSydneyReconnect             bool           `json:"enableSydneyReconnect"`
+	EnableWorkIQ                      bool           `json:"enableWorkIQ"`
+	WorkIQClientID                    string         `json:"workIQClientId"`
 	AutoStart                         bool           `json:"autoStart"`
 }
 
@@ -122,6 +126,8 @@ func defaultRuntimeSettings() runtimeSettings {
 		EnableDesignerImageGen4o:          os.Getenv("M365_ENABLE_DESIGNER_IMAGE_GEN_4O") == "true",
 		EnableCodeCanvas:                  os.Getenv("M365_ENABLE_CODE_CANVAS") == "true",
 		EnableSydneyReconnect:             os.Getenv("M365_ENABLE_SYDNEY_RECONNECT") == "true",
+		EnableWorkIQ:                      os.Getenv("M365_ENABLE_WORK_IQ") == "true",
+		WorkIQClientID:                    os.Getenv("M365_WORKIQ_CLIENT_ID"),
 	}
 }
 func settingsPath() string {
@@ -139,6 +145,14 @@ var openSettingsStore = sync.OnceValue(func() *settingsStore {
 	s := &settingsStore{path: settingsPath(), v: defaultRuntimeSettings()}
 	if b, e := os.ReadFile(s.path); e == nil {
 		_ = json.Unmarshal(b, &s.v)
+		if os.Getenv("M365_ENABLE_WORK_IQ") == "true" {
+			var persisted map[string]any
+			if json.Unmarshal(b, &persisted) == nil {
+				if _, explicit := persisted["enableWorkIQ"]; !explicit {
+					s.v.EnableWorkIQ = true
+				}
+			}
+		}
 	}
 	if e := validateSettings(s.v, s.upstreamTones()...); e != nil {
 		log.Printf("[settings] invalid persisted settings: %v", e)
@@ -225,9 +239,16 @@ func validateSettings(v runtimeSettings, additionalTones ...string) error {
 	if !validLicenses[v.LicenseType] {
 		return fmt.Errorf("licenseType 必须为 Starter、Premium、Free、BCAIS、BCSWW、BCWAF 或 BCWBF")
 	}
-	validScenarios := map[string]bool{"OfficeWebIncludedCopilot": true, "Bizchat": true, "CopilotConsumer": true, "Chathub": true}
+	validScenarios := map[string]bool{
+		"OfficeWebIncludedCopilot": true,
+		"OfficeWebPaidCopilot":     true,
+		"officeweb":                true,
+		"Bizchat":                  true,
+		"CopilotConsumer":          true,
+		"Chathub":                  true,
+	}
 	if !validScenarios[v.Scenario] {
-		return fmt.Errorf("scenario 必须为 OfficeWebIncludedCopilot、Bizchat、CopilotConsumer 或 Chathub")
+		return fmt.Errorf("scenario 必须为 OfficeWebIncludedCopilot、OfficeWebPaidCopilot、officeweb、Bizchat、CopilotConsumer 或 Chathub")
 	}
 	if v.AccountConcurrencyLimit < 1 || v.AccountConcurrencyLimit > 64 {
 		return fmt.Errorf("账号并发上限必须为 1-64")
@@ -235,6 +256,11 @@ func validateSettings(v runtimeSettings, additionalTones ...string) error {
 	if strings.TrimSpace(v.Scenario) == "" {
 		return fmt.Errorf("场景标识不能为空")
 	}
+	// External Work IQ REST (workiq.svc.cloud.microsoft) client ID check is commented out
+	// in favor of native Sydney WebSocket Work IQ (agent=work, scenario=officeweb).
+	// if v.EnableWorkIQ && !workIQClientIDPattern.MatchString(strings.TrimSpace(v.WorkIQClientID)) {
+	// 	return fmt.Errorf("workIQClientId must be a Microsoft Entra application (client) ID when Work IQ is enabled")
+	// }
 	return nil
 }
 func (s *settingsStore) get() runtimeSettings { s.mu.RLock(); defer s.mu.RUnlock(); return s.v }
@@ -278,7 +304,7 @@ func (s *settingsStore) save(v runtimeSettings) error {
 func (s *Server) adminSettings(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		jsonOut(w, map[string]any{"settings": s.settings.get(), "toolPlanningModeEffective": s.settings.get().ToolPlanningMode, "toolPlanningModeSource": s.settings.toolPlanningModeSource(), "codexModels": configurableCodexModels, "upstreamTones": s.settings.upstreamTones(), "autoStartSupported": autoStartSupported(), "autoStart": autoStartEnabled(), "restartRequiredFields": []string{"listenAddress", "configPath", "tokenCachePath", "sessionCachePath", "outboundProxy", "proxyPool", "clientId", "authority", "redirectUri", "scope", "debugLogPath"}})
+		jsonOut(w, map[string]any{"settings": s.settings.get(), "toolPlanningModeEffective": s.settings.get().ToolPlanningMode, "toolPlanningModeSource": s.settings.toolPlanningModeSource(), "codexModels": configurableCodexModels, "upstreamTones": s.settings.upstreamTones(), "autoStartSupported": autoStartSupported(), "autoStart": autoStartEnabled(), "workIQ": s.workIQStatus(), "restartRequiredFields": []string{"listenAddress", "configPath", "tokenCachePath", "sessionCachePath", "outboundProxy", "proxyPool", "clientId", "authority", "redirectUri", "scope", "debugLogPath"}})
 	case http.MethodPut:
 		// 前端可能只修改一个字段（如监听地址），其余字段以零值提交。
 		// 逐字段合并到当前设置再校验，避免"改一个字段弄丢其他配置"。

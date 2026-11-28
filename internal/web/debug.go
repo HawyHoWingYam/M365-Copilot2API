@@ -83,6 +83,34 @@ func redactValue(v any) {
 		}
 	}
 }
+
+// Commented out: external Work IQ REST debug redaction returned true on empty/chunked bodies
+// (when json.Unmarshal failed), falsely redacting non-Work-IQ chunked traffic.
+// func (s *Server) isWorkIQDebugRequest(r *http.Request, body []byte) bool {
+// 	if s == nil || s.settings == nil || r == nil || !s.settings.get().EnableWorkIQ {
+// 		return false
+// 	}
+// 	if r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses" && r.URL.Path != "/v1/messages" {
+// 		return false
+// 	}
+// 	var envelope struct {
+// 		Model string `json:"model"`
+// 	}
+// 	if json.Unmarshal(body, &envelope) != nil {
+// 		return true
+// 	}
+// 	return isWorkIQAutoModel(envelope.Model)
+// }
+
+func debugCapturedBodies(s *Server, r *http.Request, input, output []byte) (any, any) {
+	// if s.isWorkIQDebugRequest(r, input) {
+	// 	return map[string]any{"redacted": "Work IQ request content", "model": "auto"},
+	// 		map[string]any{"redacted": "Work IQ response content"}
+	// }
+	_, _ = s, r
+	return redactBody(input), redactBody(output)
+}
+
 func debugLevel(status int) string {
 	if status >= 500 {
 		return "error"
@@ -212,7 +240,8 @@ func (s *Server) debugMiddleware(next http.Handler) http.Handler {
 		start := time.Now()
 		next.ServeHTTP(cw, r)
 		out := cw.body.Bytes()
-		rec := debugRecord{ID: "dbg_" + uuid.NewString(), At: start, Level: debugLevel(cw.status), Path: r.URL.Path, Method: r.Method, Status: cw.status, DurationMS: time.Since(start).Milliseconds(), TokenSource: "unavailable_from_chathub", CacheSource: "not_reported_by_upstream", Client: redactBody(in), Gateway: redactBody(out), Upstream: map[string]any{"captured": false, "reason": "ChatHub transport tracing not yet attached to request context"}}
+		clientDebug, gatewayDebug := debugCapturedBodies(s, r, in, out)
+		rec := debugRecord{ID: "dbg_" + uuid.NewString(), At: start, Level: debugLevel(cw.status), Path: r.URL.Path, Method: r.Method, Status: cw.status, DurationMS: time.Since(start).Milliseconds(), TokenSource: "unavailable_from_chathub", CacheSource: "not_reported_by_upstream", Client: clientDebug, Gateway: gatewayDebug, Upstream: map[string]any{"captured": false, "reason": "ChatHub transport tracing not yet attached to request context"}}
 		s.debug.add(rec)
 	})
 }

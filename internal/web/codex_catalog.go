@@ -86,7 +86,8 @@ func (s *Server) isImageModel(model string) bool {
 }
 
 func isImageModelWithMappings(model string, mappings []modelMapping) bool {
-	id := strings.ToLower(strings.TrimSpace(model))
+	canonical, _ := normalizeRequestedModel(model)
+	id := strings.ToLower(strings.TrimSpace(canonical))
 	for _, m := range configuredModelSpecs(mappings) {
 		if strings.ToLower(m.ID) == id {
 			return m.Image
@@ -103,7 +104,8 @@ func isKnownPublicModel(model string) bool {
 }
 
 func knownConfiguredModel(model string, mappings []modelMapping) bool {
-	id := strings.ToLower(strings.TrimSpace(model))
+	canonical, _ := normalizeRequestedModel(model)
+	id := strings.ToLower(strings.TrimSpace(canonical))
 	if id == "" {
 		return true
 	}
@@ -113,7 +115,7 @@ func knownConfiguredModel(model string, mappings []modelMapping) bool {
 		}
 	}
 	switch id {
-	case "claude", "gpt-5.4-quick", "gpt-5.3-think-deeper", "gpt_61_sol_reasoning":
+	case "auto", "claude", "gpt-5.4-quick", "gpt-5.3-think-deeper", "gpt_61_sol_reasoning":
 		return true
 	}
 	return false
@@ -143,7 +145,8 @@ func knownUpstreamTones() []string {
 }
 
 func configuredModelMapping(model string, mappings []modelMapping) (modelMapping, bool) {
-	model = strings.ToLower(strings.TrimSpace(model))
+	canonical, _ := normalizeRequestedModel(model)
+	model = strings.ToLower(strings.TrimSpace(canonical))
 	for _, mapping := range mappings {
 		if strings.EqualFold(strings.TrimSpace(mapping.PublicModel), model) {
 			return mapping, true
@@ -224,21 +227,25 @@ func configuredReasoningTone(model, effort string, mappings []modelMapping) (str
 	if err != nil {
 		return "", err
 	}
-	if tone, ok := configuredModelTone(model, mappings); ok {
+	canonical, _ := normalizeRequestedModel(model)
+	if tone, ok := configuredModelTone(canonical, mappings); ok {
 		return tone, nil
 	}
-	base := modelTone(model)
-	if strictModelMode() && strings.EqualFold(base, "magic") {
+	if strings.EqualFold(canonical, "auto") {
+		return "Magic", nil
+	}
+	base := modelTone(canonical)
+	if strictModelMode() && base == "magic" {
 		return "", fmt.Errorf("model %q has no configured upstream route", model)
 	}
 	// Explicit reasoning aliases are never silently downgraded by a generic client default.
-	if base == gpt61SolTone || strings.Contains(strings.ToLower(model), "reasoning") {
+	if base == gpt61SolTone || strings.Contains(strings.ToLower(canonical), "reasoning") {
 		return base, nil
 	}
 	if e == "" || e == "none" || e == "minimal" || e == "low" {
 		return base, nil
 	}
-	switch strings.ToLower(strings.TrimSpace(model)) {
+	switch strings.ToLower(strings.TrimSpace(canonical)) {
 	case "claude", "claude-sonnet":
 		return "Claude_Sonnet_Reasoning", nil
 	case "gpt-5.2":

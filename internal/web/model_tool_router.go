@@ -7,6 +7,10 @@ import (
 )
 
 func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) string {
+	return modelToolRouterPromptWithWorkIQ(prompt, tools, choice, false)
+}
+
+func modelToolRouterPromptWithWorkIQ(prompt string, tools []map[string]any, choice any, workIQ bool) string {
 	defs, _ := json.Marshal(tools)
 	mode := normalizedToolChoiceMode(choice)
 	rules := `- If a tool is needed, respond with: CALL_TOOL: tool_name({"arg1":"value1"})
@@ -14,6 +18,10 @@ func modelToolRouterPrompt(prompt string, tools []map[string]any, choice any) st
 - Only use tools from the available list above
 - Validate all arguments against the tool's schema
 - Do not invent tools that are not in the list`
+	if workIQ {
+		rules += `
+- Microsoft 365 organizational data (Outlook emails, Teams chats/channels, Calendar meetings, OneDrive/SharePoint files, people/directory) is searched natively by the upstream assistant without calling Available tools: respond with NO_TOOL_NEEDED unless the request requires local filesystem, shell, or declared client function execution`
+	}
 	// Multi-turn: completed tool evidence (tool[...], tool_calls:) was already
 	// acted upon, so re-invoking those tools would duplicate work.
 	if strings.Contains(prompt, "tool_calls:") || strings.Contains(prompt, "tool[call_") {

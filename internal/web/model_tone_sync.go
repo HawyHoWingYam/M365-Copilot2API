@@ -145,17 +145,18 @@ func (s *Server) modelMappings() []modelMapping {
 
 func (s *Server) requestModelRoute(model, effort string) (string, modelAccountScope, error) {
 	mappings := s.modelMappings()
-	if strings.TrimSpace(model) != "" {
-		if mapping, ok := configuredModelMapping(model, mappings); ok && !mapping.AutoDiscovered {
+	canonical, _ := normalizeRequestedModel(model)
+	if strings.TrimSpace(canonical) != "" {
+		if mapping, ok := configuredModelMapping(canonical, mappings); ok && !mapping.AutoDiscovered {
 			if _, err := normalizeReasoningEffort(effort); err != nil {
 				return "", nil, err
 			}
 			if mapping.AccountScoped && len(mapping.AccountIDs) == 0 {
 				return "", nil, errModelAccountUnavailable
 			}
-			return mapping.UpstreamTone, accountIDsForModel(model, mappings), nil
+			return mapping.UpstreamTone, accountIDsForModel(canonical, mappings), nil
 		}
-		if mapping, ok := configuredModelMapping(model, mappings); ok && mapping.AutoDiscovered {
+		if mapping, ok := configuredModelMapping(canonical, mappings); ok && mapping.AutoDiscovered {
 			snapshot := modelSelectorSnapshot{}
 			if s != nil && s.settings != nil {
 				snapshot = s.settings.modelSelectorSnapshot()
@@ -163,7 +164,7 @@ func (s *Server) requestModelRoute(model, effort string) (string, modelAccountSc
 			if id, found := snapshot.PublicIDs[strings.TrimSpace(mapping.UpstreamTone)]; !found || !strings.EqualFold(id, mapping.PublicModel) {
 				return "", nil, errModelAccountUnavailable
 			}
-			route, found := s.discoveredRoutes(mappings)[strings.ToLower(strings.TrimSpace(model))]
+			route, found := s.discoveredRoutes(mappings)[strings.ToLower(strings.TrimSpace(canonical))]
 			if !found || len(route.Accounts) == 0 {
 				return "", nil, errModelAccountUnavailable
 			}
@@ -172,24 +173,27 @@ func (s *Server) requestModelRoute(model, effort string) (string, modelAccountSc
 			}
 			return route.Tone, route.Accounts, nil
 		}
-		if isBuiltinPublicModel(model) {
+		if isBuiltinPublicModel(canonical) {
 			reasoningMappings := make([]modelMapping, 0, len(mappings))
 			for _, mapping := range mappings {
 				if !mapping.AutoDiscovered {
 					reasoningMappings = append(reasoningMappings, mapping)
 				}
 			}
-			tone, err := configuredReasoningTone(model, effort, reasoningMappings)
+			tone, err := configuredReasoningTone(canonical, effort, reasoningMappings)
 			if err != nil {
 				return "", nil, err
 			}
 			scope := modelToneAccountScope(s, tone)
+			if strings.EqualFold(canonical, "auto") && scope != nil && len(scope) == 0 {
+				scope = nil
+			}
 			if scope != nil && len(scope) == 0 {
 				return "", nil, errModelAccountUnavailable
 			}
 			return tone, scope, nil
 		}
-		if route, ok := s.discoveredRoutes(mappings)[strings.ToLower(strings.TrimSpace(model))]; ok {
+		if route, ok := s.discoveredRoutes(mappings)[strings.ToLower(strings.TrimSpace(canonical))]; ok {
 			if _, err := normalizeReasoningEffort(effort); err != nil {
 				return "", nil, err
 			}
@@ -199,22 +203,23 @@ func (s *Server) requestModelRoute(model, effort string) (string, modelAccountSc
 			return route.Tone, route.Accounts, nil
 		}
 	}
-	if strictModelMode() && !knownConfiguredModel(model, mappings) {
+	if strictModelMode() && !knownConfiguredModel(canonical, mappings) {
 		return "", nil, fmt.Errorf("unknown model: %s", model)
 	}
-	tone, err := configuredReasoningTone(model, effort, mappings)
+	tone, err := configuredReasoningTone(canonical, effort, mappings)
 	return tone, nil, err
 }
 
 func isBuiltinPublicModel(model string) bool {
-	id := strings.ToLower(strings.TrimSpace(model))
+	canonical, _ := normalizeRequestedModel(model)
+	id := strings.ToLower(strings.TrimSpace(canonical))
 	for _, spec := range gatewayModels {
 		if strings.ToLower(spec.ID) == id {
 			return true
 		}
 	}
 	switch id {
-	case "claude", "gpt-5.4-quick", "gpt-5.3-think-deeper", "gpt_61_sol_reasoning":
+	case "auto", "claude", "gpt-5.4-quick", "gpt-5.3-think-deeper", "gpt_61_sol_reasoning":
 		return true
 	}
 	return false

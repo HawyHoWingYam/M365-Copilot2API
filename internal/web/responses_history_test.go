@@ -52,6 +52,7 @@ func responseTestResult(t *testing.T, w *httptest.ResponseRecorder, stream bool)
 }
 
 func TestResponsesRejectsMissingCallIdentity(t *testing.T) {
+	t.Setenv("M365_STRICT_MODEL", "")
 	for _, stream := range []bool{false, true} {
 		s := &Server{usage: &usageLog{persist: &persistStore{flush: func() error { return nil }}}}
 		w := httptest.NewRecorder()
@@ -71,6 +72,7 @@ func TestResponsesRejectsMissingCallIdentity(t *testing.T) {
 
 func seedResponseHistory(t *testing.T, stream bool) (*Server, string) {
 	t.Helper()
+	t.Setenv("M365_STRICT_MODEL", "")
 	s := &Server{usage: &usageLog{persist: &persistStore{flush: func() error { return nil }}}}
 	w := httptest.NewRecorder()
 	s.responsesWithChatHandler(w, responseTestRequest(map[string]any{"model": "m", "stream": stream, "input": "delegate", "tools": []any{namespaceFunction("multi_agent_v1", "spawn_agent")}}, "tenant-a", "session-a"), func(w http.ResponseWriter, r *http.Request) {
@@ -281,6 +283,7 @@ func TestResponsesCompletionWriteFailureRemovesHistory(t *testing.T) {
 }
 
 func TestResponsesLiveNamespaceContinuation(t *testing.T) {
+	t.Setenv("M365_STRICT_MODEL", "")
 	for _, firstStream := range []bool{true, false} {
 		t.Run(fmt.Sprint(firstStream), func(t *testing.T) {
 			s := &Server{usage: &usageLog{persist: &persistStore{flush: func() error { return nil }}}, responseMessages: map[string]map[string]*RespNode{}}

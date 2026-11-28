@@ -248,6 +248,7 @@ const dict: Record<string, Partial<Record<Locale, string>>> = {
   "Designer Image 4o": { "zh-CN": "Designer 图像 4o", "zh-TW": "Designer 圖像 4o", ja: "Designer画像4o", ko: "Designer 이미지 4o", es: "Imagen Designer 4o", fr: "Image Designer 4o", de: "Designer-Bild 4o", "pt-BR": "Imagem Designer 4o", ru: "Изображение Designer 4o", ar: "صورة Designer 4o" },
   "Code Canvas": { "zh-CN": "代码画布", "zh-TW": "程式碼畫布", ja: "コードキャンバス", ko: "코드 캔버스", es: "Lienzo de código", fr: "Canvas de code", de: "Code-Canvas", "pt-BR": "Canvas de código", ru: "Код-канвас", ar: "لوحة الكود" },
   "Sydney Reconnect": { "zh-CN": "Sydney 重连", "zh-TW": "Sydney 重連", ja: "Sydney再接続", ko: "Sydney 재연결", es: "Reconexión Sydney", fr: "Reconnexion Sydney", de: "Sydney-Wiederverbindung", "pt-BR": "Reconexão Sydney", ru: "Переподключение Sydney", ar: "إعادة اتصال Sydney" },
+  "Work IQ": { "zh-CN": "Work IQ（企业工作数据）", "zh-TW": "Work IQ（企業工作資料）", ja: "Work IQ（社内データ）", ko: "Work IQ(업무 데이터)", es: "Work IQ (datos laborales)", fr: "Work IQ (données pro)", de: "Work IQ (Arbeitsdaten)", "pt-BR": "Work IQ (dados corporativos)", ru: "Work IQ (рабочие данные)", ar: "Work IQ (بيانات العمل)" },
 
   // Login & shared table headers
   "Administrator Login": { "zh-CN": "管理员登录", "zh-TW": "管理員登入", ja: "管理者ログイン", ko: "관리자 로그인", es: "Inicio de sesión de administrador", fr: "Connexion administrateur", de: "Administrator-Anmeldung", "pt-BR": "Login de administrador", ru: "Вход администратора", ar: "تسجيل دخول المسؤول" },
