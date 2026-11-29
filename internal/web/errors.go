@@ -111,6 +111,9 @@ func upstreamStatus(err error) int {
 	if errors.Is(err, chathub.ErrImageLimit) {
 		return http.StatusTooManyRequests
 	}
+	if errors.Is(err, chathub.ErrFirstTokenTimeout) {
+		return http.StatusGatewayTimeout
+	}
 	// Local/transport failures reported as network_error must not be presented
 	// as upstream rate limiting (issue #79).
 	var netErr *UpstreamHTTPError
@@ -216,6 +219,10 @@ func writeUpstreamErrorWithAccountMode(w http.ResponseWriter, err error, account
 			return
 		}
 		writeError(status, "rate_limit_error", "upstream is rate limiting; try again shortly")
+		return
+	}
+	if errors.Is(err, chathub.ErrFirstTokenTimeout) {
+		writeError(http.StatusGatewayTimeout, "upstream_timeout", "upstream timed out before emitting first response token")
 		return
 	}
 	if IsEmptyCompletion(err) {

@@ -19,7 +19,11 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-const streamHubTrailingGrace = 250 * time.Millisecond
+const (
+	streamHubTrailingGrace     = 250 * time.Millisecond
+	streamHubKeepaliveInterval = 15 * time.Second
+	maxStreamHubReconnects     = 2
+)
 
 // Exact FluxV4 StreamHub allowedMessageTypes mirrored from copilot.cloud.microsoft (MOD 420272).
 var streamHubAllowedMessageTypes = []string{
@@ -687,6 +691,21 @@ func (b *streamHubBasin) ApplyPatches(patches []any) []string {
 	return touched
 }
 
+func (b *streamHubBasin) AllItemsJSON() []json.RawMessage {
+	if b == nil || len(b.order) == 0 {
+		return nil
+	}
+	out := make([]json.RawMessage, 0, len(b.order))
+	for _, id := range b.order {
+		if m, ok := b.items[id]; ok && m != nil {
+			if raw, err := json.Marshal(m); err == nil {
+				out = append(out, json.RawMessage(raw))
+			}
+		}
+	}
+	return out
+}
+
 func isReasoningMessage(m map[string]any) bool {
 	if m == nil {
 		return false
@@ -861,13 +880,12 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 		return conn.WriteMessage(msgType, data)
 	}
 
-	var readerDone <-chan struct{}
+	var stopCurrentReader func()
 	defer func() {
-		if conn != nil {
+		if stopCurrentReader != nil {
+			stopCurrentReader()
+		} else if conn != nil {
 			_ = conn.Close()
-		}
-		if readerDone != nil {
-			<-readerDone
 		}
 	}()
 
@@ -943,6 +961,7 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 		}
 		return Result{}, &DialError{Status: 0, Kind: classifyTransportError(err), cause: fmt.Errorf("streamhub chat_request send: %w", err)}
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
 
 	var firstTokenTimer *time.Timer
 	var firstTokenTimeout <-chan time.Time
@@ -960,10 +979,20 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 		}
 	}()
 
+	stopFirstTokenTimer := func() {
+		if firstTokenTimer != nil {
+			firstTokenTimer.Stop()
+			firstTokenTimeout = nil
+		}
+	}
+
 	var deltas []string
 	var streamed strings.Builder
+	var citeHold strings.Builder
 	firstTextTokenReceived := false
-	emitDelta := func(d string) error {
+	references := make(map[string]Reference)
+
+	emitCleanDelta := func(d string) error {
 		if d == "" {
 			return nil
 		}
@@ -975,10 +1004,7 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 		}
 		if !firstTextTokenReceived && strings.TrimSpace(d) != "" {
 			firstTextTokenReceived = true
-			if firstTokenTimer != nil {
-				firstTokenTimer.Stop()
-				firstTokenTimeout = nil
-			}
+			stopFirstTokenTimer()
 			log.Printf("streamhub timing first_delta_ms=%d len=%d", time.Since(payloadSentAt).Milliseconds(), len(d))
 			ts.FirstTokenReceived = time.Now().UTC().Format(time.RFC3339Nano)
 		}
@@ -988,6 +1014,47 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 			return onDelta(d)
 		}
 		return nil
+	}
+
+	emitDelta := func(d string) error {
+		if d == "" {
+			return nil
+		}
+		combined := d
+		if citeHold.Len() > 0 {
+			combined = citeHold.String() + d
+			citeHold.Reset()
+		}
+		clean, hold := stripPrivateCitationMarkersStream(combined)
+		if hold != "" {
+			citeHold.WriteString(hold)
+		}
+		if clean == "" {
+			return nil
+		}
+		if len(references) > 0 {
+			clean, _ = CleanAndResolveStreamHubText(clean, references)
+		}
+		return emitCleanDelta(clean)
+	}
+
+	flushCiteHold := func() error {
+		if citeHold.Len() == 0 {
+			return nil
+		}
+		rem := citeHold.String()
+		citeHold.Reset()
+		if strings.HasPrefix(rem, citeOpen) {
+			return nil
+		}
+		rem = strings.TrimPrefix(rem, citeStartRune)
+		if rem == "" {
+			return nil
+		}
+		if len(references) > 0 {
+			rem, _ = CleanAndResolveStreamHubText(rem, references)
+		}
+		return emitCleanDelta(rem)
 	}
 
 	quickGuard := func(text string) bool {
@@ -1044,7 +1111,6 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 	var meteringInformation any
 	var spokenText string
 	var storageMessageID string
-	references := make(map[string]Reference)
 	var firstServiceResponse bool
 	var sawTerminal bool
 	var sawChatResponse bool
@@ -1088,6 +1154,7 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 		if !ok || suffix == "" {
 			return nil
 		}
+		stopFirstTokenTimer()
 		reasoningBuf.WriteString(suffix)
 		if onEvent != nil {
 			return onEvent(StreamEvent{
@@ -1154,7 +1221,8 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 			return false, nil
 		}
 
-		if mt == "Progress" || mt == "InternalSearchQuery" || mt == "InternalLoaderMessage" || ct == "SearchResults" || ct == "Code" || ct == "ToolCall" {
+		if mt == "Progress" || mt == "InternalSearchQuery" || mt == "InternalLoaderMessage" || mt == "GeneratedCode" || mt == "GenerateGraphicArt" || ct == "SearchResults" || ct == "Code" || ct == "ToolCall" || strings.EqualFold(ct, "GraphicArt") || strings.EqualFold(ct, "image") || m["contentGenerationProgressList"] != nil {
+			stopFirstTokenTimer()
 			if onEvent != nil {
 				pkey := msgID + "|" + mt + "|" + text
 				if !seenProgress[pkey] {
@@ -1215,10 +1283,13 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 		if arg == nil {
 			return false, nil
 		}
-		if onEvent != nil {
-			for _, ev := range extractToolEvents(arg, seenStreamTools) {
-				if err := onEvent(ev); err != nil {
-					return false, err
+		if toolEvs := extractToolEvents(arg, seenStreamTools); len(toolEvs) > 0 {
+			stopFirstTokenTimer()
+			if onEvent != nil {
+				for _, ev := range toolEvs {
+					if err := onEvent(ev); err != nil {
+						return false, err
+					}
 				}
 			}
 		}
@@ -1357,6 +1428,9 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 	}
 
 	finalizeAndReturn := func() (Result, error) {
+		if ferr := flushCiteHold(); ferr != nil {
+			return Result{}, ferr
+		}
 		ts.LastTokenReceived = time.Now().UTC().Format(time.RFC3339Nano)
 		log.Printf("streamhub timing completion_ms=%d streamed_text=%d events=%d skipped_snapshots=%d refs=%d", time.Since(payloadSentAt).Milliseconds(), streamed.Len(), len(events), skippedSnapshots, len(references))
 
@@ -1370,20 +1444,70 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 		if rateLimited(authoritative) {
 			return Result{}, ErrRateLimitNotice
 		}
-		text, ferr := finalizeText(streamed.String(), authoritative, skippedSnapshots, emitDelta)
-		if ferr != nil {
-			return Result{}, ferr
+		cleanedAuth, resolvedRefs := CleanAndResolveStreamHubText(authoritative, references)
+
+		// Detect whether symbolic links like ](turn1file2) or lenticular markers
+		// like 【Download file.xlsx-9ffe54】 were already emitted to onDelta before
+		// the final references frame arrived.
+		streamedText := streamed.String()
+		var trailingResolved []Reference
+		seenTrailingURL := map[string]bool{}
+		for _, ref := range resolvedRefs {
+			if ref.CitationRefID == "" || ref.TargetLink == "" || seenTrailingURL[ref.TargetLink] {
+				continue
+			}
+			if strings.Contains(streamedText, "]("+ref.CitationRefID+")") || strings.Contains(streamedText, "【"+ref.CitationRefID+"】") {
+				seenTrailingURL[ref.TargetLink] = true
+				trailingResolved = append(trailingResolved, ref)
+			}
+		}
+
+		var text string
+		if len(trailingResolved) > 0 && cleanedAuth != "" {
+			// Avoid re-emitting the entire body on streaming clients; append
+			// concise resolved URLs as a trailing delta and return the inline-
+			// rewritten cleanedAuth on Result.Text.
+			var footer strings.Builder
+			for _, ref := range trailingResolved {
+				label := strings.TrimSpace(ref.Title)
+				if label == "" {
+					label = ref.CitationRefID
+				}
+				footer.WriteString("\n\n[")
+				footer.WriteString(label)
+				footer.WriteString("](")
+				footer.WriteString(ref.TargetLink)
+				footer.WriteString(")")
+			}
+			if ferr := emitCleanDelta(footer.String()); ferr != nil {
+				return Result{}, ferr
+			}
+			text = cleanedAuth
+		} else {
+			var ferr error
+			text, ferr = finalizeText(streamedText, cleanedAuth, skippedSnapshots, emitCleanDelta)
+			if ferr != nil {
+				return Result{}, ferr
+			}
 		}
 		if text == "" {
 			text = strings.Join(deltas, "")
 		}
+		text, _ = CleanAndResolveStreamHubText(text, references)
 		if imageLimitDetected(text) {
 			return Result{}, ErrImageLimit
 		}
 		if rateLimited(text) {
 			return Result{}, ErrRateLimitNotice
 		}
-		if text == "" {
+
+		basinJSON := basin.AllItemsJSON()
+		imgSources := make([]json.RawMessage, 0, len(events)+len(basinJSON))
+		imgSources = append(imgSources, events...)
+		imgSources = append(imgSources, basinJSON...)
+		imgs := imageURLs(imgSources)
+
+		if text == "" && len(imgs) == 0 {
 			return Result{}, ErrEmptyCompletion
 		}
 		if offense != "" {
@@ -1410,7 +1534,7 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 			RawResult:                 rawResult,
 			Events:                    events,
 			Normalized:                NormalizeEvents(events),
-			Images:                    imageURLs(events),
+			Images:                    imgs,
 			Timestamps:                ts,
 		}
 		if c.Pool != nil {
@@ -1435,29 +1559,99 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 		msg []byte
 		err error
 	}
-	readCh := make(chan wsRead, 8)
-	done := make(chan struct{})
-	readStopped := make(chan struct{})
-	readerDone = readStopped
-	defer close(done)
-	go func() {
-		defer close(readStopped)
-		defer close(readCh)
-		for {
-			_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-			_, msg, err := conn.ReadMessage()
-			select {
-			case readCh <- wsRead{msg: msg, err: err}:
-			case <-done:
-				return
-			case <-ctx.Done():
-				return
+	startReader := func(activeConn *websocket.Conn) (<-chan wsRead, func()) {
+		ch := make(chan wsRead, 8)
+		done := make(chan struct{})
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			defer close(ch)
+			for {
+				_ = activeConn.SetReadDeadline(time.Now().Add(90 * time.Second))
+				_, msg, err := activeConn.ReadMessage()
+				select {
+				case ch <- wsRead{msg: msg, err: err}:
+				case <-done:
+					return
+				case <-ctx.Done():
+					return
+				}
+				if err != nil {
+					return
+				}
 			}
-			if err != nil {
-				return
+		}()
+		var once sync.Once
+		stop := func() {
+			once.Do(func() {
+				close(done)
+				_ = activeConn.Close()
+				<-stopped
+			})
+		}
+		return ch, stop
+	}
+
+	readCh, stopReader := startReader(conn)
+	stopCurrentReader = stopReader
+
+	reconnectStreamHub := func() error {
+		if stopCurrentReader != nil {
+			stopCurrentReader()
+			stopCurrentReader = nil
+		}
+		reconnURL, buildErr := BuildWSURLWithProfile(acc, req.SessionID, req.ConversationID, requestID, req.LicenseType, req.Scenario, req.DisableMemory, true)
+		if buildErr != nil {
+			return buildErr
+		}
+		newConn, _, dialErr := c.Dialer.DialContext(ctx, reconnURL, dialHeadersForURL(c.HTTPHeader, reconnURL))
+		if dialErr != nil {
+			return dialErr
+		}
+		writeMu.Lock()
+		conn = newConn
+		writeMu.Unlock()
+		_ = newConn.SetReadDeadline(time.Now().Add(45 * time.Second))
+		_ = newConn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		if err := wsWrite(websocket.TextMessage, []byte(`{"protocol":"json","version":1}`+rs)); err != nil {
+			_ = newConn.Close()
+			return fmt.Errorf("reconnect handshake send: %w", err)
+		}
+		_, hsRaw, err := newConn.ReadMessage()
+		if err != nil {
+			_ = newConn.Close()
+			return fmt.Errorf("reconnect handshake recv: %w", err)
+		}
+		for _, p := range strings.Split(string(hsRaw), rs) {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			var hsResp struct {
+				Error string `json:"error"`
+			}
+			if json.Unmarshal([]byte(p), &hsResp) == nil && hsResp.Error != "" {
+				_ = newConn.Close()
+				return fmt.Errorf("reconnect handshake rejected: %s", hsResp.Error)
 			}
 		}
-	}()
+		_ = wsWrite(websocket.TextMessage, []byte(`{"type":6}`+rs))
+		if err := wsWrite(websocket.TextMessage, []byte(streamHubOpenChannelFrame())); err != nil {
+			_ = newConn.Close()
+			return fmt.Errorf("reconnect open channel: %w", err)
+		}
+		if err := wsWrite(websocket.TextMessage, []byte(streamHubSubscribeFrame(req.ConversationID, false))); err != nil {
+			_ = newConn.Close()
+			return fmt.Errorf("reconnect subscribe: %w", err)
+		}
+		_ = newConn.SetWriteDeadline(time.Time{})
+		readCh, stopCurrentReader = startReader(newConn)
+		return nil
+	}
+
+	pingTicker := time.NewTicker(streamHubKeepaliveInterval)
+	defer pingTicker.Stop()
+	reconnectCount := 0
 
 	for {
 		var read wsRead
@@ -1467,6 +1661,9 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 		case <-firstTokenTimeout:
 			_ = conn.Close()
 			return Result{}, ErrFirstTokenTimeout
+		case <-pingTicker.C:
+			_ = wsWrite(websocket.TextMessage, []byte(`{"type":6}`+rs))
+			continue
 		case <-ctx.Done():
 			_ = conn.Close()
 			if errors.Is(ctx.Err(), context.Canceled) {
@@ -1511,7 +1708,11 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 			ts.FirstServiceResponseReceived = time.Now().UTC().Format(time.RFC3339Nano)
 		}
 
+		reconnected := false
 		for _, part := range strings.Split(string(read.msg), rs) {
+			if reconnected {
+				break
+			}
 			part = strings.TrimSpace(part)
 			if part == "" {
 				continue
@@ -1520,13 +1721,18 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 				log.Printf("[trace:streamhub] frame_len=%d preview=%q", len(part), truncate(part, 160))
 			}
 			b := []byte(part)
-			events = append(events, json.RawMessage(b))
 			var obj map[string]any
 			if err := json.Unmarshal(b, &obj); err != nil {
 				continue
 			}
 			t, _ := obj["type"].(float64)
 			target, _ := obj["target"].(string)
+			if int(t) == 2 {
+				if note, ok := obj["item"].(map[string]any); ok && !noteMatchesCurrentRequest(note, requestID) {
+					continue
+				}
+			}
+			events = append(events, json.RawMessage(b))
 
 			switch int(t) {
 			case 6: // SignalR ping
@@ -1534,10 +1740,24 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 				continue
 
 			case 7: // SignalR close
+				allowReconnect, _ := obj["allowReconnect"].(bool)
+				hasBudget := ctx.Err() == nil
+				if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= 10*time.Second {
+					hasBudget = false
+				}
+				if !sawTerminal && !sawChatResponse && allowReconnect && reconnectCount < maxStreamHubReconnects && hasBudget {
+					reconnectCount++
+					log.Printf("streamhub reconnecting attempt=%d conv=%s", reconnectCount, req.ConversationID)
+					if rerr := reconnectStreamHub(); rerr != nil {
+						return Result{}, fmt.Errorf("streamhub reconnect %d failed: %w", reconnectCount, rerr)
+					}
+					reconnected = true
+					continue
+				}
 				if errStr, _ := obj["error"].(string); errStr != "" && !sawTerminal && !sawChatResponse {
 					return Result{}, fmt.Errorf("streamhub closed with error: %s", errStr)
 				}
-				if sawTerminal || sawChatResponse || streamed.Len() > 0 {
+				if sawTerminal || sawChatResponse || streamed.Len() > 0 || len(imageURLs(events)) > 0 {
 					return finalizeAndReturn()
 				}
 				return Result{}, fmt.Errorf("streamhub closed before completion: %w", io.ErrUnexpectedEOF)
@@ -1693,4 +1913,28 @@ func (c *Client) chatStreamHub(ctx context.Context, acc Account, req Request, on
 			}
 		}
 	}
+}
+
+// noteMatchesCurrentRequest filters out historical turn replays emitted by
+// FluxV4 StreamHub right after subscribing to an existing conversation
+// (first_turn=false). Live Microsoft StreamHub tags every replayed note with
+// the prior turn's requestId UUID, including BotTurnUnlocked/EndOfRequest.
+func noteMatchesCurrentRequest(note map[string]any, currentRequestID string) bool {
+	if currentRequestID == "" || note == nil {
+		return true
+	}
+	if rid, _ := note["requestId"].(string); rid != "" {
+		return strings.EqualFold(rid, currentRequestID)
+	}
+	if arg, ok := note["argument"].(map[string]any); ok {
+		if rid, _ := arg["requestId"].(string); rid != "" {
+			return strings.EqualFold(rid, currentRequestID)
+		}
+	}
+	if cr, ok := note["chatResponse"].(map[string]any); ok {
+		if rid, _ := cr["requestId"].(string); rid != "" {
+			return strings.EqualFold(rid, currentRequestID)
+		}
+	}
+	return true
 }

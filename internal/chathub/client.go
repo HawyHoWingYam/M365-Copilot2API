@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -314,6 +315,7 @@ type Reference struct {
 	Title               string `json:"title,omitempty"`
 	Snippet             string `json:"snippet,omitempty"`
 	LastUpdatedDate     string `json:"lastUpdatedDate,omitempty"`
+	CitationRefID       string `json:"citationRefId,omitempty"`
 }
 
 type Client struct {
@@ -595,6 +597,13 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		defer firstTokenTimer.Stop()
 	}
 
+	stopFirstTokenTimer := func() {
+		if firstTokenTimer != nil {
+			firstTokenTimer.Stop()
+			firstTokenTimeout = nil
+		}
+	}
+
 	var deltas []string
 	var streamed strings.Builder
 	firstTextTokenReceived := false
@@ -610,10 +619,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		}
 		if !firstTextTokenReceived && strings.TrimSpace(d) != "" {
 			firstTextTokenReceived = true
-			if firstTokenTimer != nil {
-				firstTokenTimer.Stop()
-				firstTokenTimeout = nil
-			}
+			stopFirstTokenTimer()
 			log.Printf("chathub timing first_delta_ms=%d len=%d", time.Since(payloadSentAt).Milliseconds(), len(d))
 			ts.FirstTokenReceived = time.Now().UTC().Format(time.RFC3339Nano)
 			phase = PhaseStreaming
@@ -830,13 +836,19 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 							}
 						}
 						if len(seenStreamTools) > beforeTools {
+							stopFirstTokenTimer()
 							phase = PhaseStreaming
 						}
 					}
 
 					for _, ev := range classifyUpdateMessages(msgs) {
 						if ev.Kind == "reasoning" {
+							if ev.Text != "" {
+								stopFirstTokenTimer()
+							}
 							reasoningBuf.WriteString(ev.Text)
+						} else if ev.Kind == "progress" || ev.Kind == "tool" {
+							stopFirstTokenTimer()
 						}
 						ev.Raw = eventRaw(arg)
 						if ev.Kind != "text" && onEvent != nil {
@@ -850,8 +862,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 						m, _ := mraw.(map[string]any)
 						mt, _ := m["messageType"].(string)
 						ct, _ := m["contentType"].(string)
-						if mt == "Progress" || ct == "SearchResults" || ct == "Code" || ct == "ToolCall" {
+						if mt == "Progress" || mt == "GeneratedCode" || mt == "GenerateGraphicArt" || ct == "SearchResults" || ct == "Code" || ct == "ToolCall" || ct == "GraphicArt" || ct == "image" || m["contentGenerationProgressList"] != nil {
 							toolFrame = true
+							stopFirstTokenTimer()
 						}
 					}
 					if thr, ok := arg["throttling"]; ok {
@@ -1638,27 +1651,29 @@ func buildOptionsSets(flags FeatureFlags) []any {
 			"flux_v3_image_gen_enable_story",
 			"rich_responses")
 	}
-	if flags.DeepWork {
-		optionsSets = append(optionsSets, "enable_deep_work")
-	}
-	if flags.ComputerUse {
-		optionsSets = append(optionsSets, "enable_computer_use")
-	}
-	if flags.RealtimeVoice {
-		optionsSets = append(optionsSets, "enable_realtime_voice")
-	}
-	if flags.SystemPromptOverride {
-		optionsSets = append(optionsSets, "enable_system_prompt_override")
-	}
-	if flags.DesignerImageGen4o {
-		optionsSets = append(optionsSets, "enable_designer_image_gen_4o")
-	}
-	if flags.CodeCanvas {
-		optionsSets = append(optionsSets, "feature.enableCodeCanvas")
-	}
-	if flags.SydneyReconnect {
-		optionsSets = append(optionsSets, "enable_sydney_reconnect")
-	}
+	// Commented out: these optionsSets strings are not recognized by M365 Copilot upstream
+	// (or already hardcoded in URL variants for feature.enableCodeCanvas).
+	// if flags.DeepWork {
+	// 	optionsSets = append(optionsSets, "enable_deep_work")
+	// }
+	// if flags.ComputerUse {
+	// 	optionsSets = append(optionsSets, "enable_computer_use")
+	// }
+	// if flags.RealtimeVoice {
+	// 	optionsSets = append(optionsSets, "enable_realtime_voice")
+	// }
+	// if flags.SystemPromptOverride {
+	// 	optionsSets = append(optionsSets, "enable_system_prompt_override")
+	// }
+	// if flags.DesignerImageGen4o {
+	// 	optionsSets = append(optionsSets, "enable_designer_image_gen_4o")
+	// }
+	// if flags.CodeCanvas {
+	// 	optionsSets = append(optionsSets, "feature.enableCodeCanvas")
+	// }
+	// if flags.SydneyReconnect {
+	// 	optionsSets = append(optionsSets, "enable_sydney_reconnect")
+	// }
 	return optionsSets
 }
 
@@ -1682,6 +1697,9 @@ func parseReference(rm map[string]any) Reference {
 	if lud, ok := rm["lastUpdatedDate"].(string); ok {
 		ref.LastUpdatedDate = lud
 	}
+	if cr, ok := rm["citationRefId"].(string); ok {
+		ref.CitationRefID = cr
+	}
 	if dd, ok := rm["displayData"].(map[string]any); ok {
 		if content, ok := dd["content"].(string); ok && content != "" {
 			var inner struct {
@@ -1689,6 +1707,7 @@ func parseReference(rm map[string]any) Reference {
 				Snippet             string `json:"snippet"`
 				ProviderDisplayName string `json:"providerDisplayName"`
 				LastUpdatedDate     string `json:"lastUpdatedDate"`
+				CitationRefID       string `json:"citationRefId"`
 			}
 			if json.Unmarshal([]byte(content), &inner) == nil {
 				if ref.Title == "" {
@@ -1702,6 +1721,9 @@ func parseReference(rm map[string]any) Reference {
 				}
 				if ref.LastUpdatedDate == "" {
 					ref.LastUpdatedDate = inner.LastUpdatedDate
+				}
+				if ref.CitationRefID == "" {
+					ref.CitationRefID = inner.CitationRefID
 				}
 			}
 		}
@@ -1728,8 +1750,9 @@ func parseSuggestedResponse(m map[string]any) SuggestedResponse {
 }
 
 var (
-	citeOpen  = string([]rune{0xE200}) + "cite" + string([]rune{0xE202})
-	citeClose = string([]rune{0xE201})
+	citeOpen      = string([]rune{0xE200}) + "cite" + string([]rune{0xE202})
+	citeStartRune = string([]rune{0xE200})
+	citeClose     = string([]rune{0xE201})
 )
 
 func StripCitationMarkers(text string, refs map[string]Reference) (string, []string) {
@@ -1758,4 +1781,122 @@ func StripCitationMarkers(text string, refs map[string]Reference) (string, []str
 		}
 	}
 	return b.String(), urls
+}
+
+// stripPrivateCitationMarkersStream removes complete private-use citation blocks
+// (\uE200...\uE201) from a streaming fragment and holds back any incomplete
+// marker prefix starting with \uE200 until the closing \uE201 arrives.
+func stripPrivateCitationMarkersStream(pending string) (string, string) {
+	if pending == "" || !strings.Contains(pending, citeStartRune) {
+		return pending, ""
+	}
+	var b strings.Builder
+	for {
+		i := strings.Index(pending, citeStartRune)
+		if i < 0 {
+			b.WriteString(pending)
+			return b.String(), ""
+		}
+		b.WriteString(pending[:i])
+		after := pending[i+len(citeStartRune):]
+		j := strings.Index(after, citeClose)
+		if j < 0 {
+			return b.String(), pending[i:]
+		}
+		pending = after[j+len(citeClose):]
+	}
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func lenticularLabel(key, title string) string {
+	label := strings.TrimSpace(key)
+	if len(label) > 7 && label[len(label)-7] == '-' {
+		allHex := true
+		for i := len(label) - 6; i < len(label); i++ {
+			if !isHexByte(label[i]) {
+				allHex = false
+				break
+			}
+		}
+		if allHex {
+			label = strings.TrimSpace(label[:len(label)-7])
+		}
+	}
+	if label != "" {
+		return label
+	}
+	if t := strings.TrimSpace(title); t != "" {
+		return t
+	}
+	return strings.TrimSpace(key)
+}
+
+// CleanAndResolveStreamHubText removes leaked private-use citation markers
+// (\uE200...\uE201), rewrites symbolic Markdown file links like
+// [label](turn1file2) to their resolved SharePoint/OneDrive targetLink, and
+// expands StreamHub lenticular reference placeholders like
+// 【Download report.xlsx-9ffe54】 or 【1-ba4217】 to Markdown links.
+func CleanAndResolveStreamHubText(text string, refs map[string]Reference) (string, []Reference) {
+	if text == "" {
+		return "", nil
+	}
+	cleaned, hold := stripPrivateCitationMarkersStream(text)
+	if hold != "" {
+		// Unclosed stray \uE200 marker at end of finalized text: drop only the
+		// private-use prefix if it begins with citeOpen, otherwise drop the
+		// dangling control rune so callers never see \uE200.
+		if !strings.HasPrefix(hold, citeOpen) {
+			cleaned += strings.TrimPrefix(hold, citeStartRune)
+		}
+	}
+	if len(refs) == 0 {
+		return cleaned, nil
+	}
+	byRefID := make(map[string]Reference)
+	refIDKeys := make([]string, 0, len(refs))
+	mapKeys := make([]string, 0, len(refs))
+	for k, ref := range refs {
+		if strings.TrimSpace(ref.TargetLink) == "" {
+			continue
+		}
+		mapKeys = append(mapKeys, k)
+		cid := strings.TrimSpace(ref.CitationRefID)
+		if cid == "" {
+			continue
+		}
+		if _, exists := byRefID[cid]; !exists {
+			byRefID[cid] = ref
+			refIDKeys = append(refIDKeys, cid)
+		}
+	}
+	sort.Strings(refIDKeys)
+	sort.Strings(mapKeys)
+
+	var resolved []Reference
+	for _, cid := range refIDKeys {
+		ref := byRefID[cid]
+		needle := "](" + cid + ")"
+		if strings.Contains(cleaned, needle) {
+			cleaned = strings.ReplaceAll(cleaned, needle, "]("+ref.TargetLink+")")
+			resolved = append(resolved, ref)
+		}
+	}
+	for _, k := range mapKeys {
+		ref := refs[k]
+		needle := "【" + k + "】"
+		if strings.Contains(cleaned, needle) {
+			label := lenticularLabel(k, ref.Title)
+			cleaned = strings.ReplaceAll(cleaned, needle, "["+label+"]("+ref.TargetLink+")")
+			rCopy := ref
+			rCopy.CitationRefID = k
+			if strings.TrimSpace(rCopy.Title) == "" {
+				rCopy.Title = label
+			}
+			resolved = append(resolved, rCopy)
+		}
+	}
+	return cleaned, resolved
 }

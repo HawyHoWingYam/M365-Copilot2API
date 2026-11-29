@@ -13,6 +13,9 @@ import (
 	"m365-copilot2api/internal/outbound"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,9 +27,21 @@ const (
 	designerAppServiceScope  = "https://designerappservice.officeapps.live.com/.default"
 	maxGeneratedImageBytes   = 20 << 20
 	maxImageEditRequestBytes = maxGeneratedImageBytes + (2 << 20)
-	generatedImageTTL        = 15 * time.Minute
-	maxGeneratedImages       = 128
+	generatedImageTTL        = 24 * time.Hour
+	maxGeneratedImages       = 200
 )
+
+var (
+	imageDownloadHTTPClient     = func() *http.Client { return outbound.HTTPClient() }
+	designerAccessTokenOverride func(acc auth.AccountToken) (string, error)
+)
+
+type materializedImage struct {
+	LocalURL    string
+	B64         string
+	ContentType string
+	SourceURL   string
+}
 
 type generatedImage struct {
 	Data        []byte
@@ -121,7 +136,18 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 		endpoint = "/v1/images/edits"
 		prompt = fmt.Sprintf("Edit the first attached image. Size: %s. Model: %s. Instructions: %s. Preserve everything not requested to change.", size, model, b.Prompt)
 	}
-	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, chathub.Request{Text: prompt, Tone: "magic", Attachments: b.Attachments, LicenseType: s.settings.get().LicenseType, Scenario: s.settings.get().Scenario, FeatureFlags: s.featureFlags()})
+	cfg := s.settings.get()
+	imgReq := chathub.Request{
+		Text:              prompt,
+		Tone:              "magic",
+		Attachments:       b.Attachments,
+		LicenseType:       cfg.LicenseType,
+		Scenario:          cfg.Scenario,
+		FeatureFlags:      s.featureFlagsWithWorkIQ(cfg.EnableWorkIQ),
+		FirstTokenTimeout: time.Duration(cfg.FirstTokenTimeoutSeconds) * time.Second,
+		DisableMemory:     true,
+	}
+	res, err := s.chatWithAccount(ctx, acc.ID, chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID}, imgReq)
 	if err != nil {
 		writeUpstreamError(w, err)
 		return
@@ -166,49 +192,19 @@ func (s *Server) imageGenerations(w http.ResponseWriter, r *http.Request) {
 		images = images[:b.N]
 	}
 
-	var designerToken string
-	data := make([]map[string]string, 0, len(images))
-	for _, sourceURL := range images {
-		if strings.HasPrefix(strings.ToLower(sourceURL), "data:image/") {
-			if format == "b64_json" {
-				parts := strings.SplitN(sourceURL, ",", 2)
-				if len(parts) != 2 {
-					writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "invalid upstream image data")
-					return
-				}
-				data = append(data, map[string]string{"b64_json": parts[1]})
-			} else {
-				data = append(data, map[string]string{"url": sourceURL})
-			}
-			continue
-		}
-		if !isDesignerImageURL(sourceURL) {
-			if format == "b64_json" {
-				writeOpenAIError(w, http.StatusBadGateway, "unsupported_response_format", "upstream returned URL, not b64_json")
-				return
-			}
-			data = append(data, map[string]string{"url": sourceURL})
-			continue
-		}
-		if designerToken == "" {
-			designerToken, err = s.designerAccessToken(acc)
-			if err != nil {
-				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", upstreamError(err))
-				return
-			}
-		}
-		imageData, contentType, err := downloadDesignerImage(ctx, sourceURL, designerToken)
-		if err != nil {
-			log.Printf("[image-gen-download] err=%v", err)
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_error", upstreamError(err))
-			return
-		}
+	materialized, err := s.materializeGeneratedImages(ctx, r, acc, images, format == "b64_json")
+	if err != nil {
+		log.Printf("[image-gen-download] err=%v", err)
+		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", upstreamError(err))
+		return
+	}
+	data := make([]map[string]string, 0, len(materialized))
+	for _, m := range materialized {
 		if format == "b64_json" {
-			data = append(data, map[string]string{"b64_json": base64.StdEncoding.EncodeToString(imageData)})
-			continue
+			data = append(data, map[string]string{"b64_json": m.B64})
+		} else {
+			data = append(data, map[string]string{"url": m.LocalURL})
 		}
-		id := s.storeGeneratedImage(imageData, contentType)
-		data = append(data, map[string]string{"url": generatedImageURL(r, id)})
 	}
 
 	s.usage.record(UsageRecord{
@@ -318,6 +314,9 @@ func (s *Server) imageEdits(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) designerAccessToken(acc auth.AccountToken) (string, error) {
+	if designerAccessTokenOverride != nil {
+		return designerAccessTokenOverride(acc)
+	}
 	if strings.TrimSpace(acc.RefreshToken) == "" {
 		return "", fmt.Errorf("account has no refresh token for Designer image download")
 	}
@@ -339,6 +338,14 @@ func isDesignerImageURL(raw string) bool {
 	return err == nil && strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Hostname(), "designerapp.officeapps.live.com")
 }
 
+func isAsyncGWImageURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	return strings.HasSuffix(strings.ToLower(u.Hostname()), ".asyncgw.teams.microsoft.com")
+}
+
 func downloadDesignerImage(ctx context.Context, rawURL, accessToken string) ([]byte, string, error) {
 	if !isDesignerImageURL(rawURL) {
 		return nil, "", fmt.Errorf("unsupported generated image host")
@@ -349,7 +356,7 @@ func downloadDesignerImage(ctx context.Context, rawURL, accessToken string) ([]b
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Accept", "image/*")
-	client := *outbound.HTTPClient()
+	client := *imageDownloadHTTPClient()
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if len(via) >= 3 || !isDesignerImageURL(next.URL.String()) {
 			return http.ErrUseLastResponse
@@ -381,11 +388,254 @@ func downloadDesignerImage(ctx context.Context, rawURL, accessToken string) ([]b
 	return body, contentType, nil
 }
 
+func downloadAuthenticatedImage(ctx context.Context, rawURL, accessToken string) ([]byte, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return nil, "", fmt.Errorf("unsupported image URL scheme")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if accessToken != "" {
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+	}
+	req.Header.Set("Accept", "image/*")
+	client := *imageDownloadHTTPClient()
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("image download HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGeneratedImageBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if len(body) > maxGeneratedImageBytes {
+		return nil, "", fmt.Errorf("generated image exceeds %d bytes", maxGeneratedImageBytes)
+	}
+	contentType := resp.Header.Get("Content-Type")
+	if contentType == "" || !strings.HasPrefix(strings.ToLower(contentType), "image/") {
+		contentType = http.DetectContentType(body)
+	}
+	if !strings.HasPrefix(strings.ToLower(contentType), "image/") {
+		return nil, "", fmt.Errorf("upstream returned non-image content (%s)", contentType)
+	}
+	return body, contentType, nil
+}
+
+func (s *Server) materializeGeneratedImages(ctx context.Context, r *http.Request, acc auth.AccountToken, urls []string, wantB64 bool) ([]materializedImage, error) {
+	var designerToken string
+	out := make([]materializedImage, 0, len(urls))
+	for _, sourceURL := range urls {
+		if strings.HasPrefix(strings.ToLower(sourceURL), "data:image/") {
+			parts := strings.SplitN(sourceURL, ",", 2)
+			if len(parts) != 2 {
+				return nil, fmt.Errorf("invalid upstream image data")
+			}
+			raw, err := base64.StdEncoding.DecodeString(parts[1])
+			if err != nil {
+				return nil, fmt.Errorf("decode upstream image data: %w", err)
+			}
+			ct := http.DetectContentType(raw)
+			if semi := strings.IndexByte(parts[0], ';'); semi > len("data:") {
+				ct = parts[0][len("data:"):semi]
+			}
+			id := s.storeGeneratedImage(raw, ct)
+			item := materializedImage{
+				LocalURL:    generatedImageURL(r, id),
+				ContentType: ct,
+				SourceURL:   sourceURL,
+			}
+			if wantB64 {
+				item.B64 = parts[1]
+			}
+			out = append(out, item)
+			continue
+		}
+		var imageData []byte
+		var contentType string
+		var dlErr error
+		switch {
+		case isDesignerImageURL(sourceURL):
+			if designerToken == "" {
+				designerToken, dlErr = s.designerAccessToken(acc)
+				if dlErr != nil {
+					return nil, dlErr
+				}
+			}
+			imageData, contentType, dlErr = downloadDesignerImage(ctx, sourceURL, designerToken)
+		case isAsyncGWImageURL(sourceURL):
+			imageData, contentType, dlErr = downloadAuthenticatedImage(ctx, sourceURL, acc.AccessToken)
+		default:
+			imageData, contentType, dlErr = downloadAuthenticatedImage(ctx, sourceURL, acc.AccessToken)
+			if dlErr != nil && acc.AccessToken != "" {
+				imageData, contentType, dlErr = downloadAuthenticatedImage(ctx, sourceURL, "")
+			}
+		}
+		if dlErr != nil {
+			if !wantB64 && !isDesignerImageURL(sourceURL) {
+				out = append(out, materializedImage{LocalURL: sourceURL, SourceURL: sourceURL})
+				continue
+			}
+			return nil, dlErr
+		}
+		id := s.storeGeneratedImage(imageData, contentType)
+		item := materializedImage{
+			LocalURL:    generatedImageURL(r, id),
+			ContentType: contentType,
+			SourceURL:   sourceURL,
+		}
+		if wantB64 {
+			item.B64 = base64.StdEncoding.EncodeToString(imageData)
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (s *Server) materializeChatImages(r *http.Request, acc auth.AccountToken, rawURLs []string) ([]string, string) {
+	if len(rawURLs) == 0 {
+		return nil, ""
+	}
+	parent := context.Background()
+	if r != nil {
+		parent = r.Context()
+	}
+	dlCtx, cancel := context.WithTimeout(parent, 60*time.Second)
+	defer cancel()
+	mat, err := s.materializeGeneratedImages(dlCtx, r, acc, rawURLs, false)
+	if err != nil {
+		log.Printf("[chat-image] materialize failed: %v", err)
+		return nil, ""
+	}
+	urls := make([]string, 0, len(mat))
+	mdLines := make([]string, 0, len(mat))
+	for _, m := range mat {
+		if m.LocalURL == "" {
+			continue
+		}
+		urls = append(urls, m.LocalURL)
+		mdLines = append(mdLines, fmt.Sprintf("![Generated Image](%s)", m.LocalURL))
+	}
+	return urls, strings.Join(mdLines, "\n")
+}
+
+func imagesStoreDir() string {
+	if dir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dir != "" {
+		return filepath.Join(dir, "images")
+	}
+	h, _ := os.UserHomeDir()
+	return filepath.Join(h, ".config", "m365-copilot2api", "images")
+}
+
+func extForImageContentType(ct string) string {
+	lct := strings.ToLower(strings.TrimSpace(ct))
+	switch {
+	case strings.Contains(lct, "jpeg") || strings.Contains(lct, "jpg"):
+		return ".jpg"
+	case strings.Contains(lct, "webp"):
+		return ".webp"
+	case strings.Contains(lct, "gif"):
+		return ".gif"
+	default:
+		return ".png"
+	}
+}
+
+func contentTypeForImageExt(ext string) string {
+	switch strings.ToLower(ext) {
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".webp":
+		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	default:
+		return "image/png"
+	}
+}
+
+func persistGeneratedImageToDisk(id string, data []byte, contentType string, now time.Time) {
+	dir := imagesStoreDir()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		log.Printf("[image-store] mkdir %s failed: %v", dir, err)
+		return
+	}
+	target := filepath.Join(dir, id+extForImageContentType(contentType))
+	if err := writeFileAtomic(target, data, 0600); err != nil {
+		log.Printf("[image-store] write %s failed: %v", target, err)
+		return
+	}
+	pruneGeneratedImageDisk(dir, now)
+}
+
+func pruneGeneratedImageDisk(dir string, now time.Time) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	type diskItem struct {
+		path    string
+		modTime time.Time
+	}
+	kept := make([]diskItem, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		info, ierr := e.Info()
+		if ierr != nil {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		if now.Sub(info.ModTime()) > generatedImageTTL {
+			_ = os.Remove(p)
+			continue
+		}
+		kept = append(kept, diskItem{path: p, modTime: info.ModTime()})
+	}
+	if len(kept) <= maxGeneratedImages {
+		return
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].modTime.Before(kept[j].modTime) })
+	for i := 0; i < len(kept)-maxGeneratedImages; i++ {
+		_ = os.Remove(kept[i].path)
+	}
+}
+
+func loadGeneratedImageFromDisk(id string, now time.Time) (generatedImage, bool) {
+	dir := imagesStoreDir()
+	for _, ext := range []string{".png", ".jpg", ".webp", ".gif"} {
+		p := filepath.Join(dir, id+ext)
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		if now.Sub(info.ModTime()) > generatedImageTTL {
+			_ = os.Remove(p)
+			return generatedImage{}, false
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return generatedImage{}, false
+		}
+		return generatedImage{
+			Data:        data,
+			ContentType: contentTypeForImageExt(ext),
+			ExpiresAt:   info.ModTime().Add(generatedImageTTL),
+		}, true
+	}
+	return generatedImage{}, false
+}
+
 func (s *Server) storeGeneratedImage(data []byte, contentType string) string {
 	id := uuid.NewString()
 	now := time.Now()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.generatedImages == nil {
 		s.generatedImages = map[string]generatedImage{}
 	}
@@ -407,15 +657,21 @@ func (s *Server) storeGeneratedImage(data []byte, contentType string) string {
 		}
 	}
 	s.generatedImages[id] = generatedImage{Data: append([]byte(nil), data...), ContentType: contentType, ExpiresAt: now.Add(generatedImageTTL)}
+	s.mu.Unlock()
+	persistGeneratedImageToDisk(id, data, contentType, now)
 	return id
 }
 
 func generatedImageURL(r *http.Request, id string) string {
 	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+	if r != nil && (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")) {
 		scheme = "https"
 	}
-	return fmt.Sprintf("%s://%s/v1/images/files/%s", scheme, r.Host, id)
+	host := "127.0.0.1:4141"
+	if r != nil && strings.TrimSpace(r.Host) != "" {
+		host = r.Host
+	}
+	return fmt.Sprintf("%s://%s/v1/images/files/%s", scheme, host, id)
 }
 
 func (s *Server) generatedImageFile(w http.ResponseWriter, r *http.Request) {
@@ -439,6 +695,22 @@ func (s *Server) generatedImageFile(w http.ResponseWriter, r *http.Request) {
 		item.Data = append([]byte(nil), item.Data...)
 	}
 	s.mu.Unlock()
+	if !ok {
+		if diskItem, found := loadGeneratedImageFromDisk(id, now); found {
+			item = diskItem
+			ok = true
+			s.mu.Lock()
+			if s.generatedImages == nil {
+				s.generatedImages = map[string]generatedImage{}
+			}
+			s.generatedImages[id] = generatedImage{
+				Data:        append([]byte(nil), diskItem.Data...),
+				ContentType: diskItem.ContentType,
+				ExpiresAt:   diskItem.ExpiresAt,
+			}
+			s.mu.Unlock()
+		}
+	}
 	if !ok {
 		http.NotFound(w, r)
 		return

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -183,7 +184,7 @@ func TestStreamHubFullTurnDeltasReasoningCitations(t *testing.T) {
 		t.Fatalf("Avalon chatStreamRequest message must omit attachments")
 	}
 
-	wantText := "你好，這是昨天的郵件摘要" + cite + "。"
+	wantText := "你好，這是昨天的郵件摘要。"
 	if res.Text != wantText {
 		t.Fatalf("res.Text = %q, want %q", res.Text, wantText)
 	}
@@ -197,8 +198,8 @@ func TestStreamHubFullTurnDeltasReasoningCitations(t *testing.T) {
 	if !ok || ref.TargetLink != "https://outlook.office.com/mail/id/123" || ref.Title != "Yesterday Mail" {
 		t.Fatalf("unexpected reference: %+v (ok=%t)", ref, ok)
 	}
-	clean, urls := StripCitationMarkers(res.Text, res.References)
-	if clean != "你好，這是昨天的郵件摘要。" || len(urls) != 1 || urls[0] != "https://outlook.office.com/mail/id/123" {
+	clean, urls := StripCitationMarkers("你好，這是昨天的郵件摘要"+cite+"。", res.References)
+	if clean != wantText || len(urls) != 1 || urls[0] != "https://outlook.office.com/mail/id/123" {
 		t.Fatalf("StripCitationMarkers = (%q, %v)", clean, urls)
 	}
 }
@@ -225,8 +226,10 @@ func TestStreamHubContinuationOmitsSubscribeCreateAction(t *testing.T) {
 					case "subscribe":
 						subCh <- item
 					case "chat_request":
-						f := `{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"messages":[{"messageId":"m1","author":"bot","messageType":"Chat","text":"continued ok"}]}}}` + rs +
-							`{"type":2,"invocationId":"1","item":{"type":"request_end","requestId":"r1","outcome":{"category":"Success"}}}` + rs
+						csr, _ := item["chatStreamRequest"].(map[string]any)
+						reqID, _ := csr["requestId"].(string)
+						f := `{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","requestId":"` + reqID + `","argument":{"requestId":"` + reqID + `","messages":[{"messageId":"m1","author":"bot","messageType":"Chat","text":"continued ok"}]}}}` + rs +
+							`{"type":2,"invocationId":"1","item":{"type":"request_end","requestId":"` + reqID + `","outcome":{"category":"Success"}}}` + rs
 						_ = conn.WriteMessage(websocket.TextMessage, []byte(f))
 						return
 					}
@@ -450,5 +453,396 @@ func TestSanitizeStreamHubPrompt(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("sanitized prompt missing %q: %q", want, got)
 		}
+	}
+}
+
+func readUntilChatRequest(conn *websocket.Conn) (subAction string, sawChat bool) {
+	for {
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return subAction, sawChat
+		}
+		for _, part := range strings.Split(string(raw), rs) {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			var m map[string]any
+			if json.Unmarshal([]byte(part), &m) != nil {
+				continue
+			}
+			if typ, _ := m["type"].(float64); int(typ) == 2 {
+				if item, ok := m["item"].(map[string]any); ok {
+					switch item["type"] {
+					case "subscribe":
+						subAction, _ = item["action"].(string)
+					case "chat_request":
+						sawChat = true
+						return subAction, sawChat
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestStreamHubFirstTokenTimeoutStoppedByProgressOrReasoning(t *testing.T) {
+	client, cleanup := newTestStreamHubServer(t, func(conn *websocket.Conn, r *http.Request) {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("{}"+rs))
+		readUntilChatRequest(conn)
+
+		// Emit Loading image progress before 100ms FirstTokenTimeout fires.
+		time.Sleep(25 * time.Millisecond)
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"messages":[{"messageId":"p-1","author":"bot","messageType":"Progress","text":"Loading image"}]}}}`+rs))
+
+		// Wait longer than FirstTokenTimeout before emitting answer text.
+		time.Sleep(180 * time.Millisecond)
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"messages":[{"messageId":"a-1","author":"bot","messageType":"Chat","text":"完成"}]}}}`+rs))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":2,"invocationId":"1","item":{"type":"request_end","outcome":{"category":"Success"}}}`+rs))
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := client.Chat(ctx, Account{AccessToken: "tok", OID: "oid1", TID: "tid1"}, Request{
+		Text:              "generate",
+		FeatureFlags:      FeatureFlags{WorkIQ: true},
+		FirstTokenTimeout: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("expected progress frame to stop firstTokenTimeout, got err=%v", err)
+	}
+	if res.Text != "完成" {
+		t.Fatalf("res.Text = %q, want 完成", res.Text)
+	}
+}
+
+func TestStreamHubFirstTokenTimeoutFiresOnSilentStream(t *testing.T) {
+	client, cleanup := newTestStreamHubServer(t, func(conn *websocket.Conn, r *http.Request) {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("{}"+rs))
+		readUntilChatRequest(conn)
+		time.Sleep(500 * time.Millisecond)
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := client.Chat(ctx, Account{AccessToken: "tok", OID: "oid1", TID: "tid1"}, Request{
+		Text:              "silent",
+		FeatureFlags:      FeatureFlags{WorkIQ: true},
+		FirstTokenTimeout: 80 * time.Millisecond,
+	})
+	if !errors.Is(err, ErrFirstTokenTimeout) {
+		t.Fatalf("err = %v, want ErrFirstTokenTimeout", err)
+	}
+}
+
+func TestStreamHubReconnectOnType7AllowReconnect(t *testing.T) {
+	var connCount atomic.Int32
+	var secondSawChatRequest atomic.Bool
+	var secondSubAction atomic.Value
+
+	client, cleanup := newTestStreamHubServer(t, func(conn *websocket.Conn, r *http.Request) {
+		n := connCount.Add(1)
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("{}"+rs))
+		if n == 1 {
+			readUntilChatRequest(conn)
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"messages":[{"messageId":"p-1","author":"bot","messageType":"Progress","text":"Loading image"}]}}}`+rs))
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":7,"error":"Connection closed with an error.","allowReconnect":true}`+rs))
+			return
+		}
+		// Second connection must subscribe without action="create" and without resending chat_request.
+		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				break
+			}
+			for _, part := range strings.Split(string(raw), rs) {
+				part = strings.TrimSpace(part)
+				if part == "" {
+					continue
+				}
+				var m map[string]any
+				if json.Unmarshal([]byte(part), &m) != nil {
+					continue
+				}
+				if typ, _ := m["type"].(float64); int(typ) == 2 {
+					if item, ok := m["item"].(map[string]any); ok {
+						switch item["type"] {
+						case "subscribe":
+							act, _ := item["action"].(string)
+							secondSubAction.Store(act)
+						case "chat_request":
+							secondSawChatRequest.Store(true)
+						}
+					}
+				}
+			}
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"messages":[{"messageId":"a-1","author":"bot","messageType":"Chat","text":"重連成功"}]}}}`+rs))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":2,"invocationId":"1","item":{"type":"request_end","outcome":{"category":"Success"}}}`+rs))
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := client.Chat(ctx, Account{AccessToken: "tok", OID: "oid1", TID: "tid1"}, Request{
+		Text:         "heavy task",
+		FeatureFlags: FeatureFlags{WorkIQ: true},
+	})
+	if err != nil {
+		t.Fatalf("expected reconnect to succeed, got err=%v", err)
+	}
+	if res.Text != "重連成功" {
+		t.Fatalf("res.Text = %q, want 重連成功", res.Text)
+	}
+	if connCount.Load() != 2 {
+		t.Fatalf("connCount = %d, want 2", connCount.Load())
+	}
+	if secondSawChatRequest.Load() {
+		t.Fatal("reconnect must not resend duplicate chat_request")
+	}
+	if gotAct, _ := secondSubAction.Load().(string); gotAct == "create" {
+		t.Fatalf("reconnect subscribe action = %q, must not be create", gotAct)
+	}
+}
+
+func TestStreamHubReconnectBoundedLimit(t *testing.T) {
+	var connCount atomic.Int32
+	client, cleanup := newTestStreamHubServer(t, func(conn *websocket.Conn, r *http.Request) {
+		n := connCount.Add(1)
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("{}"+rs))
+		if n == 1 {
+			readUntilChatRequest(conn)
+		} else {
+			_, _, _ = conn.ReadMessage()
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":7,"error":"Connection closed with an error.","allowReconnect":true}`+rs))
+	})
+	defer cleanup()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, err := client.Chat(ctx, Account{AccessToken: "tok", OID: "oid1", TID: "tid1"}, Request{
+		Text:         "keeps closing",
+		FeatureFlags: FeatureFlags{WorkIQ: true},
+	})
+	if err == nil {
+		t.Fatal("expected error after exceeding reconnect bound")
+	}
+	if connCount.Load() != int32(1+maxStreamHubReconnects) {
+		t.Fatalf("connCount = %d, want %d", connCount.Load(), 1+maxStreamHubReconnects)
+	}
+}
+
+func TestStreamHubResolvesTurnFileLinksAndStripsRawCitations(t *testing.T) {
+	multiCite := string([]rune{0xE200}) + "cite" + string([]rune{0xE202}) + "turn1search13" + string([]rune{0xE202}) + "turn1search14" + string([]rune{0xE201})
+	shareURL := "https://tenant-my.sharepoint.com/:x:/g/personal/user/IQDEg2nujbQDTp0"
+
+	client, cleanup := newTestStreamHubServer(t, func(conn *websocket.Conn, r *http.Request) {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("{}"+rs))
+		readUntilChatRequest(conn)
+
+		// Split multiCite across two deltas, and stream (turn1file2) before the final reference arrives.
+		frames := []string{
+			`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"messages":[{"messageId":"a-1","author":"bot","messageType":"Chat","text":""}],"cursor":{"j":"$['a-1'].text","p":0}}}}`,
+			`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"w":"已建立檔案` + multiCite[:5] + `"}}}`,
+			`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"w":"` + multiCite[5:] + `。\n\n[下載 Excel 檔案](turn1file2)"}}}`,
+			`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"messages":[{"messageId":"a-1","author":"bot","messageType":"Chat","text":"已建立檔案` + multiCite + `。\n\n[下載 Excel 檔案](turn1file2)","references":{"下載 Excel 檔案-fdd492":{"citationRefId":"turn1file2","targetLink":"` + shareURL + `","title":"極簡清單.xlsx"}}}]}}}`,
+			`{"type":2,"invocationId":"1","item":{"type":"request_end","outcome":{"category":"Success"}}}`,
+		}
+		for _, f := range frames {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(f+rs))
+		}
+	})
+	defer cleanup()
+
+	var streamed strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := client.ChatWithDelta(ctx, Account{AccessToken: "tok", OID: "oid1", TID: "tid1"}, Request{
+		Text:         "create excel",
+		FeatureFlags: FeatureFlags{WorkIQ: true},
+	}, func(d string) error {
+		streamed.WriteString(d)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ChatWithDelta failed: %v", err)
+	}
+	if strings.ContainsRune(res.Text, 0xE200) || strings.ContainsRune(streamed.String(), 0xE200) {
+		t.Fatalf("leaked raw citation marker: text=%q streamed=%q", res.Text, streamed.String())
+	}
+	wantText := "已建立檔案。\n\n[下載 Excel 檔案](" + shareURL + ")"
+	if res.Text != wantText {
+		t.Fatalf("res.Text = %q, want %q", res.Text, wantText)
+	}
+	if !strings.Contains(streamed.String(), shareURL) {
+		t.Fatalf("streamed text missing resolved SharePoint URL: %q", streamed.String())
+	}
+}
+
+func TestStreamHubImageOnlyCompletionAndArtifactExclusion(t *testing.T) {
+	designerURL := "https://designerapp.officeapps.live.com/designerapp/document.ashx?path=%2Fabc%2Fdalle-123.png&speType=Image&fileToken=AAD-1"
+
+	t.Run("image-only completion succeeds", func(t *testing.T) {
+		client, cleanup := newTestStreamHubServer(t, func(conn *websocket.Conn, r *http.Request) {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("{}"+rs))
+			readUntilChatRequest(conn)
+			frames := []string{
+				`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","argument":{"messages":[{"messageId":"img-1","author":"bot","messageType":"Progress","contentType":"GraphicArt","contentOrigin":"ImageGeneration","text":"Loading image","contentGenerationProgressList":[{"contentType":"image","ImageReferenceUrls":["` + designerURL + `"]}]}]}}}`,
+				`{"type":2,"invocationId":"1","item":{"type":"request_end","outcome":{"category":"Success"}}}`,
+			}
+			for _, f := range frames {
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(f+rs))
+			}
+		})
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res, err := client.Chat(ctx, Account{AccessToken: "tok", OID: "oid1", TID: "tid1"}, Request{
+			Text:         "draw cat",
+			FeatureFlags: FeatureFlags{WorkIQ: true},
+		})
+		if err != nil {
+			t.Fatalf("expected image-only completion to succeed, got err=%v", err)
+		}
+		if len(res.Images) != 1 || res.Images[0] != designerURL {
+			t.Fatalf("res.Images = %v, want [%s]", res.Images, designerURL)
+		}
+	})
+
+	t.Run("non-image artifactvalidatepass excluded and empty fails", func(t *testing.T) {
+		raw := []json.RawMessage{json.RawMessage(`{"url":"https://jp-prod.asyncgw.teams.microsoft.com/v1/objects/0-ea-d11/views/original/test.artifactvalidatepass","icon":"https://res.cdn.office.net/icon.png"}`)}
+		if got := imageURLs(raw); len(got) != 0 {
+			t.Fatalf("expected non-image artifact & CDN icon excluded, got %v", got)
+		}
+
+		client, cleanup := newTestStreamHubServer(t, func(conn *websocket.Conn, r *http.Request) {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("{}"+rs))
+			readUntilChatRequest(conn)
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":2,"invocationId":"1","item":{"type":"request_end","outcome":{"category":"Success"}}}`+rs))
+		})
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := client.Chat(ctx, Account{AccessToken: "tok", OID: "oid1", TID: "tid1"}, Request{
+			Text:         "empty",
+			FeatureFlags: FeatureFlags{WorkIQ: true},
+		})
+		if !errors.Is(err, ErrEmptyCompletion) {
+			t.Fatalf("err = %v, want ErrEmptyCompletion", err)
+		}
+	})
+}
+
+func TestCleanAndResolveStreamHubLenticularFileMarkers(t *testing.T) {
+	shareURL := "https://tenant-my.sharepoint.com/personal/user/_layouts/15/Doc.aspx?file=m365_link_verify_test.xlsx"
+	refs := map[string]Reference{
+		"Download m365_link_verify_test.xlsx-9ffe54": {
+			Title:      "m365_link_verify_test.xlsx",
+			TargetLink: shareURL,
+		},
+		"1-ba4217": {
+			Title:      "m365_link_verify_test",
+			TargetLink: shareURL,
+		},
+	}
+	in := "Created and saved to OneDrive:\n\n【Download m365_link_verify_test.xlsx-9ffe54】 【1-ba4217】"
+	got, resolved := CleanAndResolveStreamHubText(in, refs)
+	want := "Created and saved to OneDrive:\n\n[Download m365_link_verify_test.xlsx](" + shareURL + ") [1](" + shareURL + ")"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if len(resolved) != 2 {
+		t.Fatalf("resolved count = %d, want 2", len(resolved))
+	}
+}
+
+func TestStreamHubContinuationIgnoresPriorTurnReplay(t *testing.T) {
+	client, cleanup := newTestStreamHubServer(t, func(conn *websocket.Conn, r *http.Request) {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("{}"+rs))
+		for {
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			for _, part := range strings.Split(string(raw), rs) {
+				var m map[string]any
+				if json.Unmarshal([]byte(strings.TrimSpace(part)), &m) != nil {
+					continue
+				}
+				if item, ok := m["item"].(map[string]any); ok && item["type"] == "chat_request" {
+					csr, _ := item["chatStreamRequest"].(map[string]any)
+					curReqID, _ := csr["requestId"].(string)
+					oldReqID := "5f52536e-3276-4b22-a6a5-f375effb2e64"
+					frames := []string{
+						// Prior turn replay (text + image + BotTurnUnlocked + EndOfRequest) must be ignored completely.
+						`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","requestId":"` + oldReqID + `","argument":{"requestId":"` + oldReqID + `","messages":[{"messageId":"old-m1","requestId":"` + oldReqID + `","author":"bot","messageType":"Chat","text":"ACK1"}]}}}`,
+						`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","requestId":"` + oldReqID + `","argument":{"requestId":"` + oldReqID + `","messages":[{"messageId":"old-img","requestId":"` + oldReqID + `","author":"bot","messageType":"GenerateGraphicArt","adaptiveCards":[{"type":"AdaptiveCard","body":[{"type":"Image","url":"https://designerapp.officeapps.live.com/designerapp/document.ashx?path=/old.png"}]}]}]}}}`,
+						`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","requestId":"` + oldReqID + `","argument":{"requestId":"` + oldReqID + `","messages":[{"messageId":"old-unlock","requestId":"` + oldReqID + `","author":"bot","messageType":"BotTurnUnlocked"}]}}}`,
+						`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","requestId":"` + oldReqID + `","argument":{"requestId":"` + oldReqID + `","messages":[{"messageId":"old-end","requestId":"` + oldReqID + `","messageType":"EndOfRequest"}]}}}`,
+						// Current turn actual response.
+						`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","requestId":"` + curReqID + `","argument":{"requestId":"` + curReqID + `","messages":[{"messageId":"new-m1","requestId":"` + curReqID + `","author":"bot","messageType":"Chat","text":"BANANA"}]}}}`,
+						`{"type":2,"invocationId":"1","item":{"type":"message_part","target":"update","requestId":"` + curReqID + `","argument":{"requestId":"` + curReqID + `","messages":[{"messageId":"new-unlock","requestId":"` + curReqID + `","author":"bot","messageType":"BotTurnUnlocked"}]}}}`,
+						`{"type":2,"invocationId":"1","item":{"type":"request_end","requestId":"` + curReqID + `","outcome":{"category":"Success"}}}`,
+					}
+					for _, f := range frames {
+						_ = conn.WriteMessage(websocket.TextMessage, []byte(f+rs))
+					}
+					return
+				}
+			}
+		}
+	})
+	defer cleanup()
+
+	var streamed strings.Builder
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := client.ChatWithDelta(ctx, Account{AccessToken: "tok", OID: "oid1", TID: "tid1"}, Request{
+		Text:           "say BANANA",
+		ConversationID: "existing-conv-id",
+		SessionID:      "existing-sess-id",
+		FeatureFlags:   FeatureFlags{WorkIQ: true},
+	}, func(d string) error {
+		streamed.WriteString(d)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("ChatWithDelta failed: %v", err)
+	}
+	if res.Text != "BANANA" || streamed.String() != "BANANA" {
+		t.Fatalf("got res.Text=%q streamed=%q, want BANANA (prior turn ACK1 leaked)", res.Text, streamed.String())
+	}
+	if len(res.Images) != 0 {
+		t.Fatalf("prior turn image leaked into res.Images: %v", res.Images)
 	}
 }

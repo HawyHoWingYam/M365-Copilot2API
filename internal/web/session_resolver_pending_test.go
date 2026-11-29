@@ -279,3 +279,90 @@ func TestPendingToolReconciliationRejectsLossyOrOversizedArgumentNormalization(t
 		})
 	}
 }
+
+func TestBindPendingWorkIQCreateUpgradeInPlace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	t.Setenv("M365_SESSION_CACHE", path)
+	sr := openSessionResolver()
+	req := tenantReq("workiq-owner", "203.0.113.20", "pi-client")
+	call := detectedToolCall{ID: "call_read_1", Name: "read", Arguments: json.RawMessage(`{"path":"README.md"}`)}
+	toolCalls := []map[string]any{{
+		"id":       call.ID,
+		"type":     "function",
+		"function": map[string]any{"name": call.Name, "arguments": string(call.Arguments)},
+	}}
+	turn1History := []oaiMsg{
+		{Role: "user", Content: "Read README.md"},
+		{Role: "assistant", ToolCalls: toolCalls},
+	}
+	if err := sr.BindPendingToolCalls(
+		"router-sess-1",
+		"router-conv-1",
+		"acc-1",
+		&oaiReq{
+			Messages:            turn1History,
+			User:                "u-1",
+			SessionKey:          "sk-1",
+			workIQ:              true,
+			pendingWorkIQCreate: true,
+		},
+		[]detectedToolCall{call},
+		req,
+	); err != nil {
+		t.Fatalf("BindPendingToolCalls: %v", err)
+	}
+
+	// Reload from disk to verify pendingWorkIQCreate persists across restart.
+	reloaded := openSessionResolver()
+	turn2Messages := append(cloneMessages(turn1History), oaiMsg{
+		Role:       "tool",
+		ToolCallID: call.ID,
+		Name:       call.Name,
+		Content:    "README body",
+	})
+	res := reloaded.Resolve(req, &oaiReq{Messages: turn2Messages, workIQ: true})
+	if res.IsNew || res.SessionID != "router-sess-1" || res.ConversationID != "router-conv-1" || !res.PendingWorkIQCreate {
+		t.Fatalf("Resolve after Turn-1 tool call = %+v, want router-sess-1/router-conv-1 with PendingWorkIQCreate=true", res)
+	}
+	origBinding, ok := reloaded.GetSession(tenantFromRequest(req), res.SessionID)
+	if !ok {
+		t.Fatal("missing placeholder binding")
+	}
+
+	// Reconcile tool output, then upgrade placeholder in place with real StreamHub Work IQ conversation.
+	if err := reloaded.ReconcileResolvedPendingToolCalls(tenantFromRequest(req), res.SessionID, turn2Messages); err != nil {
+		t.Fatalf("ReconcileResolvedPendingToolCalls: %v", err)
+	}
+	reloaded.Bind(
+		"streamhub-sess-1",
+		"streamhub-conv-1",
+		"acc-1",
+		&oaiReq{
+			Messages:            turn2Messages,
+			workIQ:              true,
+			pendingWorkIQCreate: false,
+			replaceSessionID:    res.SessionID,
+		},
+		"Summary of README",
+		req,
+	)
+
+	if sessions := reloaded.ListSessions(); len(sessions) != 1 {
+		t.Fatalf("expected 1 session after in-place upgrade (no orphan placeholder), got %d: %+v", len(sessions), sessions)
+	}
+	turn3Messages := append(cloneMessages(turn2Messages),
+		oaiMsg{Role: "assistant", Content: "Summary of README"},
+		oaiMsg{Role: "user", Content: "Now check my Outlook emails"},
+	)
+	res3 := reloaded.Resolve(req, &oaiReq{Messages: turn3Messages, workIQ: true})
+	if res3.IsNew || res3.SessionID != "streamhub-sess-1" || res3.ConversationID != "streamhub-conv-1" || res3.PendingWorkIQCreate {
+		t.Fatalf("Resolve after upgrade = %+v, want streamhub-sess-1/streamhub-conv-1 with PendingWorkIQCreate=false", res3)
+	}
+	upgraded, ok := reloaded.GetSession(tenantFromRequest(req), "streamhub-sess-1")
+	if !ok {
+		t.Fatal("upgraded binding missing under new session ID")
+	}
+	if !upgraded.CreatedAt.Equal(origBinding.CreatedAt) || upgraded.UserField != "u-1" || upgraded.SessionKey != "sk-1" {
+		t.Fatalf("upgrade lost preserved metadata: got=%+v orig=%+v", upgraded, origBinding)
+	}
+}

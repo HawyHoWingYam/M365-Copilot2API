@@ -47,9 +47,10 @@ type sessionBinding struct {
 	Tenant string `json:"tenant,omitempty"`
 	// ExplicitID is the client-supplied X-M365-Session-Id. It is namespaced per
 	// tenant via byExplicit so two tenants may use the same id without colliding.
-	ExplicitID string `json:"explicitId,omitempty"`
-	SessionKey string `json:"sessionKey,omitempty"`
-	WorkIQ     bool   `json:"workIQ,omitempty"`
+	ExplicitID          string `json:"explicitId,omitempty"`
+	SessionKey          string `json:"sessionKey,omitempty"`
+	WorkIQ              bool   `json:"workIQ,omitempty"`
+	PendingWorkIQCreate bool   `json:"pendingWorkIQCreate,omitempty"`
 }
 
 type sessionResolver struct {
@@ -272,7 +273,8 @@ type ResolveResult struct {
 	IsNew          bool
 	// HistoryLen 鏄鐢ㄥ懡涓椂"浜戠瀵硅瘽宸插寘鍚殑娑堟伅鏉℃暟"锛?
 	// 鍗冲閲忓彂閫佺殑璧风偣涓嬫爣锛坆ody.Messages[HistoryLen:] 鍙彂鏂板閮ㄥ垎锛夈€?
-	HistoryLen int
+	HistoryLen          int
+	PendingWorkIQCreate bool
 }
 
 func clientIPFingerprint(r *http.Request) string {
@@ -318,12 +320,13 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 				sr.sessions[sessID] = sess
 				sr.persist.markDirty()
 				return ResolveResult{
-					SessionID:      sess.SessionID,
-					ConversationID: sess.ConversationID,
-					AccountID:      sess.AccountID,
-					MatchedBy:      "explicit",
-					IsNew:          false,
-					HistoryLen:     len(sess.ContextHistory),
+					SessionID:           sess.SessionID,
+					ConversationID:      sess.ConversationID,
+					AccountID:           sess.AccountID,
+					MatchedBy:           "explicit",
+					IsNew:               false,
+					HistoryLen:          len(sess.ContextHistory),
+					PendingWorkIQCreate: sess.PendingWorkIQCreate,
 				}
 			}
 		}
@@ -342,12 +345,13 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 		sr.sessions[bestID] = sess
 		sr.persist.markDirty()
 		return ResolveResult{
-			SessionID:      sess.SessionID,
-			ConversationID: sess.ConversationID,
-			AccountID:      sess.AccountID,
-			MatchedBy:      fmt.Sprintf("context_prefix_%d", n),
-			IsNew:          false,
-			HistoryLen:     n,
+			SessionID:           sess.SessionID,
+			ConversationID:      sess.ConversationID,
+			AccountID:           sess.AccountID,
+			MatchedBy:           fmt.Sprintf("context_prefix_%d", n),
+			IsNew:               false,
+			HistoryLen:          n,
+			PendingWorkIQCreate: sess.PendingWorkIQCreate,
 		}
 	}
 
@@ -360,12 +364,13 @@ func (sr *sessionResolver) Resolve(r *http.Request, body *oaiReq) ResolveResult 
 		sr.sessions[suffixID] = sess
 		sr.persist.markDirty()
 		return ResolveResult{
-			SessionID:      sess.SessionID,
-			ConversationID: sess.ConversationID,
-			AccountID:      sess.AccountID,
-			MatchedBy:      fmt.Sprintf("context_suffix_%d", suffixN),
-			IsNew:          false,
-			HistoryLen:     suffixN,
+			SessionID:           sess.SessionID,
+			ConversationID:      sess.ConversationID,
+			AccountID:           sess.AccountID,
+			MatchedBy:           fmt.Sprintf("context_suffix_%d", suffixN),
+			IsNew:               false,
+			HistoryLen:          suffixN,
+			PendingWorkIQCreate: sess.PendingWorkIQCreate,
 		}
 	}
 
@@ -893,6 +898,11 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 			}
 		}
 	}
+	if targetKey == "" && body.replaceSessionID != "" {
+		if sess, ok := sr.sessions[body.replaceSessionID]; ok && sess.Tenant == tenant {
+			targetKey = body.replaceSessionID
+		}
+	}
 	if targetKey == "" && conversationID != "" {
 		for k, sess := range sr.sessions {
 			if sess.Tenant == tenant && sess.ConversationID == conversationID {
@@ -929,6 +939,8 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 			previous := cloneSessionBinding(sess)
 			before = &previous
 		}
+		upgradingPlaceholder := body.replaceSessionID != "" && targetKey == body.replaceSessionID && pending == nil
+		oldSess := sess
 		sess.ConversationID = conversationID
 		sess.AccountID = accountID
 		sess.LastUsedAt = now
@@ -943,11 +955,17 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 		sess.ContextHistory = history
 		sess.Tenant = tenant
 		sess.WorkIQ = body.workIQ
+		sess.PendingWorkIQCreate = body.pendingWorkIQCreate
 		if explicitID != "" {
 			sess.ExplicitID = explicitID
 		}
 		sess.PendingToolCalls = append(sess.PendingToolCalls, pending...)
-		sr.sessions[targetKey] = sess
+		if upgradingPlaceholder && sessionID != "" && sessionID != targetKey {
+			sr.dropLocked(targetKey, oldSess)
+			sess.SessionID = sessionID
+		} else {
+			sr.sessions[targetKey] = sess
+		}
 		sr.reindexLocked(sess)
 		if pending == nil {
 			sr.persist.markDirty()
@@ -964,20 +982,21 @@ func (sr *sessionResolver) bind(sessionID, conversationID, accountID string, bod
 		sessionID = uuid.NewString()
 	}
 	sess := sessionBinding{
-		SessionID:        sessionID,
-		ConversationID:   conversationID,
-		AccountID:        accountID,
-		CreatedAt:        now,
-		LastUsedAt:       now,
-		IPFingerprint:    clientIPFingerprint(r),
-		UserField:        body.User,
-		ContextFinger:    contextFingerprint(history),
-		ContextHistory:   history,
-		PendingToolCalls: pending,
-		Tenant:           tenant,
-		ExplicitID:       explicitID,
-		WorkIQ:           body.workIQ,
-		SessionKey:       body.SessionKey,
+		SessionID:           sessionID,
+		ConversationID:      conversationID,
+		AccountID:           accountID,
+		CreatedAt:           now,
+		LastUsedAt:          now,
+		IPFingerprint:       clientIPFingerprint(r),
+		UserField:           body.User,
+		ContextFinger:       contextFingerprint(history),
+		ContextHistory:      history,
+		PendingToolCalls:    pending,
+		Tenant:              tenant,
+		ExplicitID:          explicitID,
+		WorkIQ:              body.workIQ,
+		PendingWorkIQCreate: body.pendingWorkIQCreate,
+		SessionKey:          body.SessionKey,
 	}
 	sr.reindexLocked(sess)
 	if pending == nil {

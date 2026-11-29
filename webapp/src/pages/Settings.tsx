@@ -5,17 +5,20 @@ import { t, LOCALES, setLocale, getLocale, type Locale } from "../i18n";
 const FLAGS: [string, string][] = [
   ["enableWorkIQ", "Work IQ"],
   ["enableMemoryV2", "Memory V2"],
-  ["enableDeepWork", "Deep Work"],
-  ["enableComputerUse", "Computer Use"],
-  ["enableRealtimeVoice", "Realtime Voice"],
-  ["enableSystemPromptOverride", "System Prompt Override"],
-  ["enableDesignerImageGen4o", "Designer Image 4o"],
-  ["enableCodeCanvas", "Code Canvas"],
-  ["enableSydneyReconnect", "Sydney Reconnect"],
+  // Commented out: these optionsSets flags are either unused/unrecognized by M365 Copilot upstream
+  // or already hardcoded in WebSocket URL variants (enableCodeCanvas).
+  // ["enableDeepWork", "Deep Work"],
+  // ["enableComputerUse", "Computer Use"],
+  // ["enableRealtimeVoice", "Realtime Voice"],
+  // ["enableSystemPromptOverride", "System Prompt Override"],
+  // ["enableDesignerImageGen4o", "Designer Image 4o"],
+  // ["enableCodeCanvas", "Code Canvas"],
+  // ["enableSydneyReconnect", "Sydney Reconnect"],
 ];
 
 const NUM_FIELDS: { key: string; id: string; label: string }[] = [
   { key: "chatTimeoutSeconds", id: "fChatTimeout", label: "Chat timeout (5-3600s)" },
+  { key: "firstTokenTimeoutSeconds", id: "fFirstTokenTimeout", label: "First token timeout (15-600s)" },
   { key: "imageTimeoutSeconds", id: "fImageTimeout", label: "Image timeout (5-3600s)" },
   { key: "contextWindow", id: "fContextWindow", label: "Context window" },
   { key: "maxOutputTokens", id: "fMaxOutput", label: "Max output tokens" },
@@ -137,7 +140,7 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
       <div className="card">
         <div className="card-head"><span>{t("Requests & models")}</span></div>
         <div className="card-body" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 14 }}>
-          {NUM_FIELDS.slice(0, 7).map((f) => (
+          {NUM_FIELDS.slice(0, 8).map((f) => (
             <div className="form-group" style={{ margin: 0 }} key={f.id}>
               <label className="form-label" htmlFor={f.id}>{t(f.label)}</label>
               <input className="form-input" id={f.id} type="number" defaultValue={gr(f.key) as number} key={`${f.id}-${gr(f.key)}`} />
@@ -150,7 +153,7 @@ export function SettingsPage({ push }: { push: (m: string, k?: "success" | "erro
       <div className="card">
         <div className="card-head"><span>{t("Accounts & limits")}</span></div>
         <div className="card-body" style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 14 }}>
-          {NUM_FIELDS.slice(7).map((f) => (
+          {NUM_FIELDS.slice(8).map((f) => (
             <div className="form-group" style={{ margin: 0 }} key={f.id}>
               <label className="form-label" htmlFor={f.id}>{t(f.label)}</label>
               <input className="form-input" id={f.id} type="number" defaultValue={gr(f.key) as number} key={`${f.id}-${gr(f.key)}`} />

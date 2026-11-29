@@ -159,7 +159,7 @@ func TestChatPayloadWorkIQEnterpriseOptionsSets(t *testing.T) {
 		"bizchat_enable_federated_connectors",
 		"enterprise_flux_smartname_early_message",
 		"update_memory_plugin",
-		"enable_deep_work",
+		// "enable_deep_work", // commented out with unused optionsSets flags
 	} {
 		if !slices.Contains(workOpts, want) {
 			t.Fatalf("Work IQ optionsSets missing %q: %v", want, workOpts)

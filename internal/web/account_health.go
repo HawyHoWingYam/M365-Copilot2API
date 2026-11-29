@@ -33,6 +33,7 @@ const (
 	CategoryWSHandshake        ErrorCategory = "WS_HANDSHAKE"
 	CategoryWSReadTimeout      ErrorCategory = "WS_READ_TIMEOUT"
 	CategoryWSWriteTimeout     ErrorCategory = "WS_WRITE_TIMEOUT"
+	CategoryFirstTokenTimeout  ErrorCategory = "FIRST_TOKEN_TIMEOUT"
 	CategoryUpstreamStructured ErrorCategory = "UPSTREAM_STRUCTURED"
 	CategoryClientCanceled     ErrorCategory = "CLIENT_CANCELED"
 	CategoryGlobalUnavailable  ErrorCategory = "GLOBAL_UNAVAILABLE"
@@ -59,6 +60,9 @@ func ClassifyError(err error) ErrorCategory {
 	}
 	if errors.Is(err, chathub.ErrRateLimitNotice) {
 		return CategoryQuota429
+	}
+	if errors.Is(err, chathub.ErrFirstTokenTimeout) {
+		return CategoryFirstTokenTimeout
 	}
 	if errors.Is(err, chathub.ErrEmptyCompletion) || errors.Is(err, chathub.ErrOffensiveContent) || errors.Is(err, chathub.ErrImageLimit) {
 		return CategoryUpstreamStructured
@@ -364,6 +368,8 @@ func CooldownForCategory(cat ErrorCategory, retryAfter int, attempt int) time.Du
 		return 15 * time.Second
 	case CategoryWSReadTimeout, CategoryWSWriteTimeout:
 		return 30 * time.Second
+	case CategoryFirstTokenTimeout:
+		return 0
 	case CategoryUpstreamStructured:
 		return 10 * time.Second
 	case CategoryClientCanceled:
@@ -778,6 +784,11 @@ func (h *accountHealth) MarkFailure(accountID string, err error, window time.Dur
 		delete(h.limited, accountID)
 		cd := CooldownForCategory(cat, 0, 1)
 		h.cooldown[accountID] = time.Now().Add(cd)
+		return
+	case CategoryFirstTokenTimeout:
+		delete(h.authFail, accountID)
+		delete(h.authFailReason, accountID)
+		delete(h.limited, accountID)
 		return
 	case CategoryUpstreamStructured:
 		cd := CooldownForCategory(cat, 0, 1)
