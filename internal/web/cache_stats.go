@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -54,7 +55,25 @@ type KeyStat struct {
 	LastUsed      time.Time `json:"last_used"`
 }
 
-var cacheStats = openCacheStats()
+var (
+	cacheStatsMu   sync.Mutex
+	cacheStatsInst *CacheStats
+)
+
+func getCacheStats() *CacheStats {
+	cacheStatsMu.Lock()
+	defer cacheStatsMu.Unlock()
+	if cacheStatsInst == nil {
+		cacheStatsInst = openCacheStats()
+	}
+	return cacheStatsInst
+}
+
+func resetCacheStatsForTest() {
+	cacheStatsMu.Lock()
+	cacheStatsInst = nil
+	cacheStatsMu.Unlock()
+}
 
 func openCacheStats() *CacheStats {
 	p := statsPath()
@@ -71,6 +90,12 @@ func openCacheStats() *CacheStats {
 }
 
 func statsPath() string {
+	if p := strings.TrimSpace(os.Getenv("M365_STATS_FILE")); p != "" {
+		return p
+	}
+	if dir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dir != "" {
+		return filepath.Join(dir, "stats.json")
+	}
 	h, _ := os.UserHomeDir()
 	return filepath.Join(h, ".config", "m365-copilot2api", "stats.json")
 }

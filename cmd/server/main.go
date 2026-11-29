@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"m365-copilot2api/internal/auth"
 	"m365-copilot2api/internal/outbound"
 	"m365-copilot2api/internal/web"
 	"net/http"
@@ -21,6 +22,9 @@ func main() {
 		}
 	}
 	web.ApplyStartupSettingsEnv()
+	if err := auth.EnsureAutoMasterKey(); err != nil {
+		log.Fatalf("initialize master key: %v", err)
+	}
 	if err := outbound.ConfigureFromEnv(); err != nil {
 		log.Fatalf("configure outbound proxy: %v", err)
 	}

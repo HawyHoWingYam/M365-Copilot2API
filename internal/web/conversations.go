@@ -119,7 +119,7 @@ func (s *Server) handleCacheStats(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	stats := cacheStats.GetStats()
+	stats := getCacheStats().GetStats()
 	jsonOut(w, map[string]any{
 		"object":     "cache_stats",
 		"stats":      stats,
@@ -132,7 +132,7 @@ func (s *Server) handleCacheStatsReset(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method not allowed")
 		return
 	}
-	cacheStats.Reset()
+	getCacheStats().Reset()
 	jsonOut(w, map[string]any{"status": "reset"})
 }
 

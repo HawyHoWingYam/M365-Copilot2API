@@ -1,25 +1,39 @@
 services:
   m365-copilot2api:
-    build: .
-    image: m365-copilot2api:latest
+    build:
+      context: .
+      args:
+        VERSION: "${M365_VERSION:-dev}"
+        COMMIT: "${M365_COMMIT:-unknown}"
+        BUILD_TIME: "${M365_BUILD_TIME:-unknown}"
+    image: "${M365_IMAGE:-m365-copilot2api:latest}"
     container_name: m365-copilot2api
     restart: unless-stopped
     ports:
-      - "127.0.0.1:4141:4141"
+      - "${M365_BIND_ADDR:-127.0.0.1}:${M365_PORT:-4141}:4141"
     environment:
+      TZ: "${TZ:-Asia/Taipei}"
       M365_LISTEN: 0.0.0.0:4141
       M365_DATA_DIR: /data
       M365_CONFIG: /data/accounts.json
-      M365_TOKEN_CACHE: /data/token-cache.json
+      M365_TOKEN_CACHE: /data/accounts.json
       M365_SESSION_CACHE: /data/sessions.json
+      M365_LEGACY_SESSION_CACHE: /data/legacy-sessions.json
+      M365_USER_SESSION_CACHE: /data/user-sessions.json
+      M365_CONVERSATION_CACHE: /data/conversations.json
       M365_API_KEYS: /data/api-keys.json
-      M365_ADMIN_PASSWORD_FILE: /data/admin-password
-      M365_ADMIN_PASSWORD_BOOTSTRAP_FILE: /run/secrets/m365_admin_password
-      M365_CHAT_TIMEOUT_SECONDS: "120"
-      M365_IMAGE_TIMEOUT_SECONDS: "150"
+      M365_STATS_FILE: /data/stats.json
+      M365_AUTO_MASTER_KEY: "${M365_AUTO_MASTER_KEY:-1}"
+      M365_MASTER_KEY: "${M365_MASTER_KEY:-}"
+      M365_ADMIN_PASSWORD: "${M365_ADMIN_PASSWORD:-}"
+      M365_ENABLE_WORK_IQ: "${M365_ENABLE_WORK_IQ:-true}"
+      M365_STRICT_MODEL: "${M365_STRICT_MODEL:-1}"
+      M365_AUTO_CLEANUP: "${M365_AUTO_CLEANUP:-0}"
+      M365_CHAT_TIMEOUT_SECONDS: "${M365_CHAT_TIMEOUT_SECONDS:-300}"
+      M365_FIRST_TOKEN_TIMEOUT_SECONDS: "${M365_FIRST_TOKEN_TIMEOUT_SECONDS:-180}"
+      M365_IMAGE_TIMEOUT_SECONDS: "${M365_IMAGE_TIMEOUT_SECONDS:-240}"
       M365_PUBLIC_IDENTITY_POLICY: "${M365_PUBLIC_IDENTITY_POLICY:-false}"
       # Set to 1 when the host has no working IPv6 route to Microsoft endpoints.
       M365_FORCE_IPV4: "${M365_FORCE_IPV4:-0}"
     volumes:
       - ./data:/data
-      - ./secrets/m365_admin_password:/run/secrets/m365_admin_password:ro

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -95,9 +96,13 @@ func openSessionResolver() *sessionResolver {
 			contextTTL = d
 		}
 	}
-	path := os.Getenv("M365_SESSION_CACHE")
+	path := strings.TrimSpace(os.Getenv("M365_SESSION_CACHE"))
 	if path == "" {
-		path = "sessions.json"
+		if dir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dir != "" {
+			path = filepath.Join(dir, "sessions.json")
+		} else {
+			path = "sessions.json"
+		}
 	}
 	sr := &sessionResolver{
 		path:        path,

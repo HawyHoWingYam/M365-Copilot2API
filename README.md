@@ -152,7 +152,13 @@ python manage.py stop     # 停止服务
 
 ### Docker 部署
 
-> 官方不提供 Dockerfile。如需容器化部署，可自行基于预编译二进制或源码构建镜像，或在 Discussions 交流社区方案。
+支持 Windows（`amd64`）与 macOS（`arm64` / `amd64`）一键容器化运行（内置 Node + Go 多阶段构建、TLS 根证书、`/healthz` 健康检查与自动主密钥初始化）：
+
+```bash
+docker compose up -d --build
+```
+
+完整部署、本地数据迁移与同事分发指南（Git 仓库构建 / Docker Hub 多架构镜像）见 [docs/docker-quickstart.md](docs/docker-quickstart.md)。
 
 ### 初始化与第一次调用
 

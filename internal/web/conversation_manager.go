@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,9 +62,13 @@ func openConversationManager() *conversationManager {
 			maxAge = time.Duration(h) * time.Hour
 		}
 	}
-	path := os.Getenv("M365_CONVERSATION_CACHE")
+	path := strings.TrimSpace(os.Getenv("M365_CONVERSATION_CACHE"))
 	if path == "" {
-		path = "conversations.json"
+		if dir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dir != "" {
+			path = filepath.Join(dir, "conversations.json")
+		} else {
+			path = "conversations.json"
+		}
 	}
 	cm := &conversationManager{
 		path:      path,

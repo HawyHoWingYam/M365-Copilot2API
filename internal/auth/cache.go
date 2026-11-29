@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -106,6 +107,56 @@ func masterKeyRaw() string {
 // EncryptionKeyConfigured reports whether tokens can be encrypted with an
 // operator-provided secret instead of the legacy public fallback.
 func EncryptionKeyConfigured() bool { return masterKeyRaw() != "" }
+
+func autoMasterKeyEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("M365_AUTO_MASTER_KEY"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func autoMasterKeyPath() string {
+	if p := strings.TrimSpace(os.Getenv("M365_MASTER_KEY_FILE")); p != "" {
+		return p
+	}
+	if dir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dir != "" {
+		return filepath.Join(dir, ".master-key")
+	}
+	h, err := os.UserHomeDir()
+	if err != nil || h == "" {
+		return filepath.Join(".", ".config", "m365-copilot2api", ".master-key")
+	}
+	return filepath.Join(h, ".config", "m365-copilot2api", ".master-key")
+}
+
+// EnsureAutoMasterKey loads or atomically generates a per-install random key
+// inside M365_DATA_DIR/.master-key when M365_AUTO_MASTER_KEY is enabled and no
+// explicit M365_MASTER_KEY / M365_TOKEN_ENCRYPTION_KEY is set.
+func EnsureAutoMasterKey() error {
+	if masterKeyRaw() != "" || !autoMasterKeyEnabled() {
+		return nil
+	}
+	path := autoMasterKeyPath()
+	if b, err := os.ReadFile(path); err == nil {
+		if key := strings.TrimSpace(string(b)); key != "" {
+			return os.Setenv("M365_MASTER_KEY", key)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("read auto master key %s: %w", path, err)
+	}
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return fmt.Errorf("generate auto master key: %w", err)
+	}
+	key := hex.EncodeToString(raw)
+	if err := writeFileAtomic(path, []byte(key+"\n"), 0o600); err != nil {
+		return fmt.Errorf("persist auto master key %s: %w", path, err)
+	}
+	log.Printf("[security] generated per-install master key at %s", path)
+	return os.Setenv("M365_MASTER_KEY", key)
+}
 
 func deriveKey(raw string) []byte {
 	pepper := []byte("m365-copilot2api-pepper-v1")

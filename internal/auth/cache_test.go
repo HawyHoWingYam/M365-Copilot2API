@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -193,5 +194,131 @@ func TestScheduleEnabledPersists(t *testing.T) {
 	}
 	if reopened.ScheduleEnabled("oid-1") {
 		t.Fatal("scheduling state was not persisted")
+	}
+}
+
+func TestEnsureAutoMasterKeyGeneratesPersistsAndSupportsWorkIQ(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("M365_DATA_DIR", dir)
+	t.Setenv("M365_MASTER_KEY", "")
+	t.Setenv("M365_TOKEN_ENCRYPTION_KEY", "")
+	t.Setenv("M365_MASTER_KEY_FILE", "")
+	t.Setenv("M365_AUTO_MASTER_KEY", "1")
+
+	if err := EnsureAutoMasterKey(); err != nil {
+		t.Fatalf("EnsureAutoMasterKey first run: %v", err)
+	}
+	if !EncryptionKeyConfigured() {
+		t.Fatal("expected EncryptionKeyConfigured() == true after EnsureAutoMasterKey")
+	}
+	firstKey := os.Getenv("M365_MASTER_KEY")
+	if len(firstKey) != 64 {
+		t.Fatalf("expected 64-char hex master key, got len=%d", len(firstKey))
+	}
+
+	keyPath := filepath.Join(dir, ".master-key")
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read .master-key: %v", err)
+	}
+	if strings.TrimSpace(string(raw)) != firstKey {
+		t.Fatal("persisted .master-key does not match in-process M365_MASTER_KEY")
+	}
+
+	storePath := filepath.Join(dir, "accounts.json")
+	store, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := store.Upsert(TokenSet{AccessToken: "a", RefreshToken: "r", Email: "u@example.com", HomeOID: "oid-1", TenantID: "tid-1", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetWorkIQToken(acc.ID, "wiq-access", "wiq-refresh", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("SetWorkIQToken failed with auto master key: %v", err)
+	}
+
+	// Simulate container restart: clear in-process env and reload from .master-key.
+	t.Setenv("M365_MASTER_KEY", "")
+	if err := EnsureAutoMasterKey(); err != nil {
+		t.Fatalf("EnsureAutoMasterKey restart: %v", err)
+	}
+	if got := os.Getenv("M365_MASTER_KEY"); got != firstKey {
+		t.Fatal("EnsureAutoMasterKey regenerated key instead of reusing persisted .master-key")
+	}
+	reopened, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := reopened.Get(acc.ID)
+	if !ok || got.WorkIQAccessToken != "wiq-access" || got.WorkIQRefreshToken != "wiq-refresh" {
+		t.Fatalf("failed to decrypt Work IQ tokens after restart: ok=%t", ok)
+	}
+}
+
+func TestEnsureAutoMasterKeyMigratesFallbackEncryptedAccounts(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("M365_DATA_DIR", dir)
+	t.Setenv("M365_MASTER_KEY", "")
+	t.Setenv("M365_TOKEN_ENCRYPTION_KEY", "")
+	t.Setenv("M365_AUTO_MASTER_KEY", "")
+
+	storePath := filepath.Join(dir, "accounts.json")
+	store, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := store.Upsert(TokenSet{AccessToken: "a", RefreshToken: "legacy-refresh-token", Email: "legacy@example.com", HomeOID: "oid-legacy", ExpiresAt: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("M365_AUTO_MASTER_KEY", "1")
+	if err := EnsureAutoMasterKey(); err != nil {
+		t.Fatalf("EnsureAutoMasterKey: %v", err)
+	}
+	reopened, err := OpenStore(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := reopened.Get(acc.ID)
+	if !ok || got.RefreshToken != "legacy-refresh-token" {
+		t.Fatalf("expected transparent fallback decryption, ok=%t got=%q", ok, got.RefreshToken)
+	}
+}
+
+func TestEnsureAutoMasterKeyExplicitEnvTakesPrecedence(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("M365_DATA_DIR", dir)
+	t.Setenv("M365_AUTO_MASTER_KEY", "1")
+	t.Setenv("M365_MASTER_KEY", "operator-provided-secret")
+	t.Setenv("M365_TOKEN_ENCRYPTION_KEY", "")
+
+	if err := EnsureAutoMasterKey(); err != nil {
+		t.Fatalf("EnsureAutoMasterKey: %v", err)
+	}
+	if got := os.Getenv("M365_MASTER_KEY"); got != "operator-provided-secret" {
+		t.Fatalf("explicit M365_MASTER_KEY was altered: %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".master-key")); !os.IsNotExist(err) {
+		t.Fatalf("expected .master-key NOT to be created when explicit key is set, stat err=%v", err)
+	}
+}
+
+func TestEnsureAutoMasterKeyNoOpWhenDisabled(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("M365_DATA_DIR", dir)
+	t.Setenv("M365_AUTO_MASTER_KEY", "")
+	t.Setenv("M365_MASTER_KEY", "")
+	t.Setenv("M365_TOKEN_ENCRYPTION_KEY", "")
+
+	if err := EnsureAutoMasterKey(); err != nil {
+		t.Fatalf("EnsureAutoMasterKey: %v", err)
+	}
+	if EncryptionKeyConfigured() {
+		t.Fatal("expected EncryptionKeyConfigured() == false when auto bootstrap disabled")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".master-key")); !os.IsNotExist(err) {
+		t.Fatalf("expected .master-key NOT to be created when disabled, stat err=%v", err)
 	}
 }

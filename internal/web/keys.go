@@ -24,7 +24,7 @@ type apiKeyRecord struct {
 }
 type apiKeyStore struct {
 	mu      sync.Mutex
-	Path    string
+	Path    string         `json:"-"`
 	Keys    []apiKeyRecord `json:"keys"`
 	persist *persistStore
 }
@@ -38,8 +38,12 @@ func newAPIKeyStore(path string) *apiKeyStore {
 func openAPIKeys() *apiKeyStore {
 	p := strings.TrimSpace(os.Getenv("M365_API_KEYS"))
 	if p == "" {
-		h, _ := os.UserHomeDir()
-		p = filepath.Join(h, ".config", "m365-copilot2api", "api-keys.json")
+		if dir := strings.TrimSpace(os.Getenv("M365_DATA_DIR")); dir != "" {
+			p = filepath.Join(dir, "api-keys.json")
+		} else {
+			h, _ := os.UserHomeDir()
+			p = filepath.Join(h, ".config", "m365-copilot2api", "api-keys.json")
+		}
 	}
 	s := newAPIKeyStore(p)
 	b, e := os.ReadFile(p)

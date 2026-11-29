@@ -1,0 +1,58 @@
+# Version control and CI
+.git
+.github
+.gitignore
+
+# Local runtime state, credentials, and captures (never leak into image)
+data/
+/data
+secrets/
+/secrets
+.env
+.env.*
+accounts.json
+sessions.json
+conversations.json
+debug-logs.jsonl
+test-results.jsonl
+*.token
+*.tokens
+*.har
+cookies*.txt
+*.log
+*.pid
+backups/
+.runtime-backups/
+
+# Local binaries and editor artifacts
+*.exe
+*.dll
+*.bak*
+*.out
+m365-copilot2api
+server
+bin/
+dist/
+.vscode/
+.idea/
+.claude/
+.DS_Store
+AGENTS.md
+
+# Frontend dependencies and pre-built SPA (built fresh in Node stage)
+node_modules/
+webapp/node_modules/
+webapp/dist/
+internal/web/web/webapp/
+
+# Planning, screenshots, and large local test harnesses
+openspec/
+docs/*.png
+docs/*.jpg
+docs/*.har
+tests/agents/
+test-artifacts/
+tmp/
+tmp_dump/
+tmp_lab/
+__pycache__/

@@ -33,7 +33,7 @@ const maxUsageRecords = 50000
 
 type usageLog struct {
 	mu      sync.Mutex
-	Path    string
+	Path    string `json:"-"`
 	records []UsageRecord
 	pending []UsageRecord
 	persist *persistStore
